@@ -2,7 +2,7 @@
 return {
   "nvim-neotest/neotest",
   dependencies = {
-    "nvim-neotest/neotest-dotnet",
+    "Issafalcon/neotest-dotnet",
     -- Add neotest-java if you are using it
     -- "nvim-neotest/neotest-java",
   },
