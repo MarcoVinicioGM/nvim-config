@@ -20,3 +20,18 @@ end, { desc = "DAP: Toggle Breakpoint" })
 
 -- In lua/config/keymaps.lua
 map("n", "<leader>e", ":Neotree toggle<CR>", { desc = "Toggle File Explorer" })
+
+-- In lua/config/keymaps.lua (add this line)
+map("n", "<leader>o", "<cmd>AerialToggle<CR>", { desc = "Toggle Code Outline" })
+
+-- In lua/config/keymaps.lua
+-- Testing keymaps
+map("n", "<leader>tt", function()
+  require("neotest").run.run()
+end, { desc = "Run Nearest Test" })
+map("n", "<leader>tT", function()
+  require("neotest").run.run(vim.fn.expand("%"))
+end, { desc = "Run Tests in File" })
+map("n", "<leader>ts", function()
+  require("neotest").summary.toggle()
+end, { desc = "Toggle Test Summary" })
