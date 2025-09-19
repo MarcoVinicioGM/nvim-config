@@ -35,3 +35,7 @@ end, { desc = "Run Tests in File" })
 map("n", "<leader>ts", function()
   require("neotest").summary.toggle()
 end, { desc = "Toggle Test Summary" })
+
+-- lua/config/keymaps.lua
+-- Keymap to find and switch projects
+map("n", "<leader>fp", "<cmd>Telescope projects<CR>", { desc = "Find Projects" })
