@@ -39,3 +39,26 @@ end, { desc = "Toggle Test Summary" })
 -- lua/config/keymaps.lua
 -- Keymap to find and switch projects
 map("n", "<leader>fp", "<cmd>Telescope projects<CR>", { desc = "Find Projects" })
+
+-- ~/.config/nvim/lua/config/keymaps.lua (add to the end of the file)
+
+-- Load our custom session recorder utility
+local session_recorder = require("utils.session_recorder")
+
+-- Create user commands that call the functions from our utility module
+vim.api.nvim_create_user_command(
+  "StartSessionRecord",
+  session_recorder.start,
+  { desc = "Start a recording session for LLM review" }
+)
+vim.api.nvim_create_user_command(
+  "EndSessionRecord",
+  session_recorder.stop,
+  { desc = "End recording session and copy data to clipboard" }
+)
+
+-- Create convenient keymaps for the commands
+-- <leader>rs => "Record Start"
+vim.keymap.set("n", "<leader>rs", "<cmd>StartSessionRecord<cr>", { desc = "Start Recording Session" })
+-- <leader>re => "Record End"
+vim.keymap.set("n", "<leader>re", "<cmd>EndSessionRecord<cr>", { desc = "End Recording Session & Copy" })
