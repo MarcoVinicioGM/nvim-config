@@ -1,2 +1,7 @@
--- bootstrap lazy.nvim, LazyVim and your plugins
-require("config.lazy")
+-- ~/.config/nvim/lua/lsu/init.lua
+-- This orchestrates loading your entire configuration
+
+require("lsu.options")
+require("lsu.plugins.core")
+require("lsu.keymaps")
+require("lsu.autocmds")
