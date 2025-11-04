@@ -43,4 +43,3 @@ keymap("n", "<leader>fg", "<cmd>Telescope live_grep<cr>", { desc = "Find text (g
 keymap("n", "<leader>fb", "<cmd>Telescope buffers<cr>", { desc = "Find buffers" })
 keymap("n", "<leader>fo", "<cmd>Telescope oldfiles<cr>", { desc = "Find old files (recent)" })
 keymap("n", "<leader>fh", "<cmd>Telescope help_tags<cr>", { desc = "Find help" })
-
