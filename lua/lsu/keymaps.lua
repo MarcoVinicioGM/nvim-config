@@ -36,3 +36,11 @@ keymap("i", "<C-s>", "<Esc><cmd>w<cr>a", { desc = "Save file (insert)" })
 
 -- Clear search highlight
 keymap("n", "<leader>h", "<cmd>nohlsearch<cr>", { desc = "Clear search highlight" })
+
+-- TELESCOPE FUZZY FINDING
+keymap("n", "<leader>ff", "<cmd>Telescope find_files<cr>", { desc = "Find files" })
+keymap("n", "<leader>fg", "<cmd>Telescope live_grep<cr>", { desc = "Find text (grep)" })
+keymap("n", "<leader>fb", "<cmd>Telescope buffers<cr>", { desc = "Find buffers" })
+keymap("n", "<leader>fo", "<cmd>Telescope oldfiles<cr>", { desc = "Find old files (recent)" })
+keymap("n", "<leader>fh", "<cmd>Telescope help_tags<cr>", { desc = "Find help" })
+
