@@ -19,6 +19,7 @@ return {
       -- other tools
       "stylua",
       "shellcheck",
+      "ltx-ls",
     },
   },
 }
