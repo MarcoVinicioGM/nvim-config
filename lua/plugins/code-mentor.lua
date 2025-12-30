@@ -8,23 +8,54 @@ return {
     dir = vim.fn.stdpath("config") .. "/lua/plugins",
     dependencies = { "nvim-lua/plenary.nvim" },
     keys = {
-      { "<leader>mr", function() require("code-mentor").review_buffer() end, desc = "Mentor: Review Buffer" },
-      { "<leader>ms", function() require("code-mentor").review_selection() end, mode = "v", desc = "Mentor: Review Selection" },
-      { "<leader>mf", function() require("code-mentor").review_function() end, desc = "Mentor: Review Function" },
-      { "<leader>md", function() require("code-mentor").explain_diagnostics() end, desc = "Mentor: Explain All Diagnostics" },
-      { "<leader>mq", function() require("code-mentor").quick_tip() end, desc = "Mentor: Quick Tip" },
+      {
+        "<leader>mr",
+        function()
+          require("code-mentor").review_buffer()
+        end,
+        desc = "Mentor: Review Buffer",
+      },
+      {
+        "<leader>ms",
+        function()
+          require("code-mentor").review_selection()
+        end,
+        mode = "v",
+        desc = "Mentor: Review Selection",
+      },
+      {
+        "<leader>mf",
+        function()
+          require("code-mentor").review_function()
+        end,
+        desc = "Mentor: Review Function",
+      },
+      {
+        "<leader>md",
+        function()
+          require("code-mentor").explain_diagnostics()
+        end,
+        desc = "Mentor: Explain All Diagnostics",
+      },
+      {
+        "<leader>mq",
+        function()
+          require("code-mentor").quick_tip()
+        end,
+        desc = "Mentor: Quick Tip",
+      },
     },
     config = function()
       local M = {}
-      
+
       -- ============================================================
       -- CONFIGURATION
       -- ============================================================
       local config = {
-        model = "gemini-2.5-flash-preview-05-20",
+        model = "gemini-3-flash-preview",
         window_width = 0.8,
         window_height = 0.8,
-        
+
         -- Your "textbook" context - add excerpts from Clean Code, etc.
         knowledge_base = [[
 ## Professional Coding Principles (Pre-loaded Context)
@@ -62,12 +93,12 @@ return {
 - Seal classes that aren't designed for inheritance
 ]],
       }
-      
+
       local state = {
         buf = nil,
         win = nil,
       }
-      
+
       -- ============================================================
       -- UI HELPERS
       -- ============================================================
@@ -77,21 +108,21 @@ return {
           state.win = nil
         end
       end
-      
+
       local function create_window(lines, title)
         close_window()
-        
+
         state.buf = vim.api.nvim_create_buf(false, true)
         vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
         vim.bo[state.buf].filetype = "markdown"
         vim.bo[state.buf].modifiable = false
         vim.bo[state.buf].bufhidden = "wipe"
-        
+
         local width = math.floor(vim.o.columns * config.window_width)
         local height = math.floor(vim.o.lines * config.window_height)
         local col = math.floor((vim.o.columns - width) / 2)
         local row = math.floor((vim.o.lines - height) / 2)
-        
+
         state.win = vim.api.nvim_open_win(state.buf, true, {
           relative = "editor",
           width = width,
@@ -103,16 +134,16 @@ return {
           title = title or " Code Mentor ",
           title_pos = "center",
         })
-        
+
         vim.wo[state.win].wrap = true
         vim.wo[state.win].conceallevel = 2
         vim.wo[state.win].cursorline = true
-        
+
         local opts = { buffer = state.buf, silent = true, nowait = true }
         vim.keymap.set("n", "q", close_window, opts)
         vim.keymap.set("n", "<Esc>", close_window, opts)
       end
-      
+
       -- ============================================================
       -- DIAGNOSTIC HELPERS
       -- ============================================================
@@ -121,21 +152,18 @@ return {
         if #diags == 0 then
           return nil
         end
-        
+
         local formatted = {}
         for _, d in ipairs(diags) do
           local severity = ({ "ERROR", "WARN", "INFO", "HINT" })[d.severity] or "UNKNOWN"
-          table.insert(formatted, string.format(
-            "[%s] Line %d: %s (Source: %s)",
-            severity,
-            d.lnum + 1,
-            d.message,
-            d.source or "unknown"
-          ))
+          table.insert(
+            formatted,
+            string.format("[%s] Line %d: %s (Source: %s)", severity, d.lnum + 1, d.message, d.source or "unknown")
+          )
         end
         return table.concat(formatted, "\n")
       end
-      
+
       -- ============================================================
       -- GEMINI API
       -- ============================================================
@@ -145,14 +173,14 @@ return {
           vim.notify("Missing API_KEY environment variable", vim.log.levels.ERROR)
           return
         end
-        
+
         vim.notify("🎓 Analyzing code...", vim.log.levels.INFO)
-        
+
         local url = "https://generativelanguage.googleapis.com/v1beta/models/"
           .. config.model
           .. ":generateContent?key="
           .. api_key
-        
+
         require("plenary.curl").post(url, {
           body = vim.fn.json_encode({
             contents = { { parts = { { text = prompt } } } },
@@ -164,26 +192,28 @@ return {
               vim.notify("API Error: " .. response.status, vim.log.levels.ERROR)
               return
             end
-            
+
             local ok, data = pcall(vim.fn.json_decode, response.body)
             if not ok or not data.candidates then
               vim.notify("Failed to parse response", vim.log.levels.ERROR)
               return
             end
-            
+
             local text = data.candidates[1].content.parts[1].text
             local lines = vim.split(text, "\n")
             create_window(lines, title)
-            
-            if callback then callback(text) end
+
+            if callback then
+              callback(text)
+            end
           end),
         })
       end
-      
+
       -- ============================================================
       -- CORE FUNCTIONS
       -- ============================================================
-      
+
       -- Full buffer review
       function M.review_buffer()
         local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
@@ -191,8 +221,9 @@ return {
         local filetype = vim.bo.filetype
         local filename = vim.fn.expand("%:t")
         local diagnostics = get_all_diagnostics() or "No diagnostics"
-        
-        local prompt = string.format([[
+
+        local prompt = string.format(
+          [[
 %s
 
 ---
@@ -230,11 +261,18 @@ You are a **Senior Code Mentor**. Review the following %s code from file "%s".
 ```
 
 Be constructive but honest. Use markdown formatting.
-]], config.knowledge_base, filetype, filename, diagnostics, filetype, code)
-        
+]],
+          config.knowledge_base,
+          filetype,
+          filename,
+          diagnostics,
+          filetype,
+          code
+        )
+
         send_to_gemini(prompt, " 🎓 Code Review: " .. filename .. " ")
       end
-      
+
       -- Visual selection review
       function M.review_selection()
         local start_pos = vim.fn.getpos("'<")
@@ -242,8 +280,9 @@ Be constructive but honest. Use markdown formatting.
         local lines = vim.api.nvim_buf_get_lines(0, start_pos[2] - 1, end_pos[2], false)
         local code = table.concat(lines, "\n")
         local filetype = vim.bo.filetype
-        
-        local prompt = string.format([[
+
+        local prompt = string.format(
+          [[
 %s
 
 ---
@@ -262,17 +301,22 @@ You are a **Senior Code Mentor**. Review this selected %s code snippet.
 ```
 
 Be concise and educational.
-]], config.knowledge_base, filetype, filetype, code)
-        
+]],
+          config.knowledge_base,
+          filetype,
+          filetype,
+          code
+        )
+
         vim.api.nvim_input("<Esc>")
         send_to_gemini(prompt, " 🎓 Selection Review ")
       end
-      
+
       -- Review current function (using Treesitter)
       function M.review_function()
         local ts_utils = require("nvim-treesitter.ts_utils")
         local node = ts_utils.get_node_at_cursor()
-        
+
         -- Walk up to find function node
         while node do
           local type = node:type()
@@ -281,18 +325,19 @@ Be concise and educational.
           end
           node = node:parent()
         end
-        
+
         if not node then
           vim.notify("No function found at cursor", vim.log.levels.WARN)
           return
         end
-        
+
         local start_row, _, end_row, _ = node:range()
         local lines = vim.api.nvim_buf_get_lines(0, start_row, end_row + 1, false)
         local code = table.concat(lines, "\n")
         local filetype = vim.bo.filetype
-        
-        local prompt = string.format([[
+
+        local prompt = string.format(
+          [[
 %s
 
 ---
@@ -312,11 +357,16 @@ Be concise and educational.
 ```
 
 Provide specific line-by-line feedback where relevant.
-]], config.knowledge_base, filetype, filetype, code)
-        
+]],
+          config.knowledge_base,
+          filetype,
+          filetype,
+          code
+        )
+
         send_to_gemini(prompt, " 🎓 Function Review ")
       end
-      
+
       -- Explain all diagnostics in detail
       function M.explain_diagnostics()
         local diagnostics = get_all_diagnostics()
@@ -324,14 +374,15 @@ Provide specific line-by-line feedback where relevant.
           vim.notify("No diagnostics in current buffer!", vim.log.levels.INFO)
           return
         end
-        
+
         local filetype = vim.bo.filetype
-        
+
         -- Get some surrounding code for context
         local lines = vim.api.nvim_buf_get_lines(0, 0, 100, false)
         local code_preview = table.concat(lines, "\n")
-        
-        local prompt = string.format([[
+
+        local prompt = string.format(
+          [[
 %s
 
 ---
@@ -355,35 +406,46 @@ For EACH diagnostic:
 4. **How to prevent it** (habit to develop)
 
 Make this a learning experience, not just fixes.
-]], config.knowledge_base, filetype, diagnostics, filetype, code_preview)
-        
+]],
+          config.knowledge_base,
+          filetype,
+          diagnostics,
+          filetype,
+          code_preview
+        )
+
         send_to_gemini(prompt, " 🎓 Diagnostic Explanations ")
       end
-      
+
       -- Quick contextual tip
       function M.quick_tip()
         local line = vim.api.nvim_get_current_line()
         local filetype = vim.bo.filetype
         local word = vim.fn.expand("<cword>")
-        
-        local prompt = string.format([[
+
+        local prompt = string.format(
+          [[
 You are a code mentor. Give ONE quick, actionable tip about this %s code.
 
 Current line: `%s`
 Word under cursor: `%s`
 
 Keep it under 3 sentences. Focus on professional best practice.
-]], filetype, line, word)
-        
+]],
+          filetype,
+          line,
+          word
+        )
+
         send_to_gemini(prompt, " 💡 Quick Tip ")
       end
-      
+
       -- ============================================================
       -- EXPOSE MODULE
       -- ============================================================
       _G["code-mentor"] = M
       package.loaded["code-mentor"] = M
-      
+
       return M
     end,
   },
