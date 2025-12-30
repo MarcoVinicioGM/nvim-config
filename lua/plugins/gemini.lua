@@ -8,11 +8,11 @@ return {
     name = "gemini-explainer",
     dir = vim.fn.stdpath("config"),
     keys = {
-      -- === 1. THE FAST ACTION (<leader>a) ===
+      -- === 1. THE FAST ACTION (<leader>A) ===
       {
-        "<leader>a",
+        "<leader>A",
         function()
-          _G.ask_gemini("gemini-2.5-flash-lite", "explain")
+          _G.ask_gemini("gemini-3-flash-preview", "explain")
         end,
         mode = { "n", "v" },
         desc = "AI: Explain/Fix (Lite)",
@@ -20,17 +20,17 @@ return {
 
       -- === 2. GENERAL QUESTIONS ===
       {
-        "<leader>Ap",
+        "<leader>ap",
         function()
-          _G.ask_gemini("gemini-2.5-flash", "ask_general")
+          _G.ask_gemini("gemini-3-flash-preview", "ask_general")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask General (Flash)",
       },
       {
-        "<leader>AP",
+        "<leader>aP",
         function()
-          _G.ask_gemini("gemini-2.5-pro", "ask_general")
+          _G.ask_gemini("gemini-3-pro-preview", "ask_general")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask General (Pro)",
@@ -38,17 +38,17 @@ return {
 
       -- === 3. CODE QUESTIONS ===
       {
-        "<leader>Aq",
+        "<leader>aq",
         function()
-          _G.ask_gemini("gemini-2.5-flash", "ask_code")
+          _G.ask_gemini("gemini-3-flash-preview", "ask_code")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask Code (Flash)",
       },
       {
-        "<leader>AQ",
+        "<leader>aQ",
         function()
-          _G.ask_gemini("gemini-2.5-pro", "ask_code")
+          _G.ask_gemini("gemini-3-pro-preview", "ask_code")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask Code (Pro)",
@@ -56,47 +56,155 @@ return {
 
       -- === 4. TOOLS ===
       {
-        "<leader>A",
+        "<leader>ae",
         function()
-          _G.ask_gemini("gemini-2.5-flash", "explain")
+          _G.ask_gemini("gemini-3-flash-preview", "explain")
         end,
         mode = { "n", "v" },
         desc = "AI: Flash Explain",
       },
       {
-        "<leader>AG",
+        "<leader>ag",
         function()
-          _G.ask_gemini("gemini-2.5-pro", "refactor")
+          _G.ask_gemini("gemini-3-pro-preview", "refactor")
         end,
         mode = { "n", "v" },
         desc = "AI: Pro Refactor",
       },
       {
-        "<leader>At",
+        "<leader>at",
         function()
-          _G.ask_gemini("gemini-2.5-pro", "test")
+          _G.ask_gemini("gemini-3-pro-preview", "test")
         end,
         mode = { "n", "v" },
         desc = "AI: Unit Test",
       },
       {
-        "<leader>Ad",
+        "<leader>ad",
         function()
-          _G.ask_gemini("gemini-2.5-flash-lite", "docstring")
+          _G.ask_gemini("gemini-3-flash-preview", "docstring")
         end,
         mode = { "n", "v" },
         desc = "AI: Docstring",
       },
       {
-        "<leader>Am",
+        "<leader>am",
         function()
           _G.generate_commit_message()
         end,
         desc = "AI: Git Commit Msg",
       },
+      -- Reopen window
+      {
+        "<leader>ao",
+        function()
+          _G.gemini_toggle_window()
+        end,
+        mode = { "n", "v" },
+        desc = "AI: Reopen Window",
+      },
     },
     config = function()
-      -- 1. HELPER: Get Context
+      -- === STATE MANAGEMENT ===
+      local gemini_buf_id = nil
+      local gemini_win_id = nil
+
+      -- 1. BUFFER HELPER
+      local function get_gemini_buf()
+        if gemini_buf_id and vim.api.nvim_buf_is_valid(gemini_buf_id) then
+          return gemini_buf_id
+        end
+        gemini_buf_id = vim.api.nvim_create_buf(false, true)
+        pcall(vim.api.nvim_buf_set_name, gemini_buf_id, "Gemini-Response-" .. gemini_buf_id)
+        vim.bo[gemini_buf_id].filetype = "markdown"
+        vim.bo[gemini_buf_id].bufhidden = "hide"
+        vim.bo[gemini_buf_id].swapfile = false
+        return gemini_buf_id
+      end
+
+      -- 2. Clear buffer
+      local function clear_gemini_buf()
+        local buf = get_gemini_buf()
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
+      end
+
+      -- 3. Get window if valid
+      local function get_gemini_win()
+        if gemini_win_id and vim.api.nvim_win_is_valid(gemini_win_id) then
+          if vim.api.nvim_win_get_buf(gemini_win_id) == gemini_buf_id then
+            return gemini_win_id
+          end
+        end
+        local buf = get_gemini_buf()
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          if vim.api.nvim_win_get_buf(win) == buf then
+            gemini_win_id = win
+            return win
+          end
+        end
+        return nil
+      end
+
+      -- 4. Open floating window
+      local function open_gemini_window(title)
+        local buf = get_gemini_buf()
+        local width = math.floor(vim.o.columns * 0.75)
+        local height = math.floor(vim.o.lines * 0.75)
+
+        gemini_win_id = vim.api.nvim_open_win(buf, true, {
+          relative = "editor",
+          width = width,
+          height = height,
+          col = math.floor((vim.o.columns - width) / 2),
+          row = math.floor((vim.o.lines - height) / 2),
+          style = "minimal",
+          border = "rounded",
+          title = title or " Gemini AI (Press q to close) ",
+          title_pos = "center",
+        })
+
+        vim.wo[gemini_win_id].wrap = true
+        vim.wo[gemini_win_id].linebreak = true
+        vim.wo[gemini_win_id].conceallevel = 2
+        vim.wo[gemini_win_id].cursorline = true
+
+        vim.keymap.set("n", "q", function()
+          if gemini_win_id and vim.api.nvim_win_is_valid(gemini_win_id) then
+            vim.api.nvim_win_close(gemini_win_id, true)
+            gemini_win_id = nil
+          end
+        end, { buffer = buf, silent = true })
+        vim.keymap.set("n", "<Esc>", function()
+          if gemini_win_id and vim.api.nvim_win_is_valid(gemini_win_id) then
+            vim.api.nvim_win_close(gemini_win_id, true)
+            gemini_win_id = nil
+          end
+        end, { buffer = buf, silent = true })
+
+        return gemini_win_id
+      end
+
+      -- 5. Toggle window (for <leader>ao)
+      _G.gemini_toggle_window = function()
+        local existing_win = get_gemini_win()
+        if existing_win then
+          vim.api.nvim_set_current_win(existing_win)
+        else
+          open_gemini_window()
+        end
+      end
+
+      -- 6. Show window after response
+      local function show_gemini_window(title)
+        local existing_win = get_gemini_win()
+        if not existing_win then
+          existing_win = open_gemini_window(title)
+        end
+        vim.api.nvim_set_current_win(existing_win)
+        pcall(vim.api.nvim_win_set_cursor, existing_win, { 1, 0 })
+      end
+
+      -- 7. CONTEXT HELPER (from your old code - gets more lines)
       local function get_context_data()
         local mode = vim.fn.mode()
         local code_content = ""
@@ -110,6 +218,7 @@ return {
           local lines = (mode == "V") and vim.api.nvim_buf_get_lines(0, start_line - 1, end_line, true)
             or vim.api.nvim_buf_get_text(0, srow - 1, scol - 1, erow - 1, ecol, {})
           code_content = table.concat(lines, "\n")
+          -- Get errors from ALL selected lines
           for i = start_line - 1, end_line - 1 do
             local diags = vim.diagnostic.get(0, { lnum = i })
             for _, d in pairs(diags) do
@@ -118,6 +227,7 @@ return {
           end
           vim.api.nvim_input("<Esc>")
         else
+          -- Normal mode: get ±10 lines of context
           local line_num = vim.api.nvim_win_get_cursor(0)[1] - 1
           code_content = table.concat(
             vim.api.nvim_buf_get_lines(
@@ -136,7 +246,7 @@ return {
         return code_content, table.concat(error_list, "\n")
       end
 
-      -- 2. MAIN LOGIC
+      -- 8. MAIN LOGIC
       _G.ask_gemini = function(model_name, intent)
         if intent == "ask_general" then
           vim.ui.input({ prompt = "Ask Gemini (" .. model_name .. "): " }, function(input)
@@ -185,7 +295,7 @@ return {
             code
           )
         else
-          -- "explain" (Default <leader>a)
+          -- "explain" (Default <leader>A) - YOUR ORIGINAL DETAILED PROMPTS
           if errors ~= "" then
             -- === SCENARIO 1: ERROR (ROBUST FIX) ===
             prompt = string.format(
@@ -217,6 +327,10 @@ return {
 
       _G.generate_commit_message = function()
         local handle = io.popen("git diff --cached")
+        if not handle then
+          vim.notify("Failed to run git diff", vim.log.levels.ERROR)
+          return
+        end
         local diff = handle:read("*a")
         handle:close()
         if diff == "" then
@@ -224,7 +338,7 @@ return {
           return
         end
         _G.send_request(
-          "gemini-2.5-flash-lite",
+          "gemini-3-flash-preview",
           "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
           "Commit Message"
         )
@@ -237,49 +351,40 @@ return {
           return
         end
 
-        local timeout = (model_name == "gemini-2.5-pro") and 20000 or 3000
+        local timeout = (model_name == "gemini-3-pro") and 20000 or 3000
         vim.notify("Asking " .. model_name .. "...", vim.log.levels.INFO, { title = "Gemini", timeout = timeout })
 
-        require("plenary.curl").post(
-          "https://generativelanguage.googleapis.com/v1beta/models/" .. model_name .. ":generateContent?key=" .. api_key,
-          {
-            body = vim.fn.json_encode({ contents = { { parts = { { text = prompt } } } } }),
-            headers = { ["Content-Type"] = "application/json" },
-            callback = vim.schedule_wrap(function(response)
-              if response.status ~= 200 then
-                vim.notify("API Error", vim.log.levels.ERROR)
-                return
-              end
-              local data = vim.fn.json_decode(response.body)
-              if not data or not data.candidates then
-                return
-              end
-              local text = data.candidates[1].content.parts[1].text
+        local url = "https://generativelanguage.googleapis.com/v1beta/models/"
+          .. model_name
+          .. ":generateContent?key="
+          .. api_key
 
-              local buf = vim.api.nvim_create_buf(false, true)
-              vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
-              vim.bo[buf].filetype = "markdown"
+        require("plenary.curl").post(url, {
+          body = vim.fn.json_encode({ contents = { { parts = { { text = prompt } } } } }),
+          headers = { ["Content-Type"] = "application/json" },
+          callback = vim.schedule_wrap(function(response)
+            if response.status ~= 200 then
+              vim.notify("API Error: " .. tostring(response.status), vim.log.levels.ERROR)
+              return
+            end
 
-              local width = math.floor(vim.o.columns * 0.75)
-              local height = math.floor(vim.o.lines * 0.75)
-              local win = vim.api.nvim_open_win(buf, true, {
-                relative = "editor",
-                width = width,
-                height = height,
-                col = (vim.o.columns - width) / 2,
-                row = (vim.o.lines - height) / 2,
-                style = "minimal",
-                border = "rounded",
-                title = " Gemini: " .. title_suffix .. " ",
-              })
-              vim.wo[win].wrap = true
-              vim.wo[win].linebreak = true
-              vim.wo[win].conceallevel = 2
-              vim.keymap.set("n", "q", ":close<CR>", { buffer = buf, silent = true })
-              vim.keymap.set("n", "<Esc>", ":close<CR>", { buffer = buf, silent = true })
-            end),
-          }
-        )
+            local ok, data = pcall(vim.fn.json_decode, response.body)
+            if not ok or not data or not data.candidates then
+              vim.notify("Failed to parse response", vim.log.levels.ERROR)
+              return
+            end
+
+            local text = data.candidates[1].content.parts[1].text
+
+            -- Clear and write fresh
+            clear_gemini_buf()
+            local buf = get_gemini_buf()
+            vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
+
+            -- Show window with title
+            show_gemini_window(" Gemini: " .. title_suffix .. " ")
+          end),
+        })
       end
     end,
   },

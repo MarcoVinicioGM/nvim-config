@@ -55,3 +55,22 @@ end, {})
 
 -- Keybinding for the command (Optional)
 vim.keymap.set("n", "<leader>gs", "<cmd>GitCloneSparse<cr>", { desc = "Git Sparse Clone" })
+
+-- Compile C# Project (dotnet build)
+vim.keymap.set("n", "<leader>cb", function()
+  local cmd = "dotnet build"
+  vim.notify("Building...", vim.log.levels.INFO)
+
+  -- Run asynchronously
+  vim.fn.jobstart(cmd, {
+    on_exit = function(_, code)
+      if code == 0 then
+        vim.notify("Build Success!", vim.log.levels.INFO)
+      else
+        vim.notify("Build Failed! Check terminal.", vim.log.levels.ERROR)
+      end
+    end,
+    -- Hook up stdout/stderr if you want to see output in a split,
+    -- but usually the notify is enough for a quick check.
+  })
+end, { desc = "Build .NET Project" })
