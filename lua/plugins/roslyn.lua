@@ -82,23 +82,19 @@ return {
       require("easy-dotnet").secrets()
     end, { desc = ".NET Secrets" })
 
-    -- 4. DOCUMENTATION (Uses functions from dotnet-docs.lua)
-    -- Primary: View full Microsoft docs
+    -- 4. COMPREHENSIVE DOCUMENTATION
+    -- Primary: .NET Reflection (100% accurate, full XML docs)
     k("n", "<leader>ck", function()
-      if _G.fetch_dotnet_docs then
-        _G.fetch_dotnet_docs()
-      else
-        vim.notify("Loading docs plugin...", vim.log.levels.WARN)
-      end
-    end, { desc = "View .NET Docs" })
+      require("reflection-docs").get_overloads()
+    end, { desc = "C# All Overloads (Reflection - 100% Accurate)" })
 
-    -- AI-powered: Fetch docs + explain with Gemini
-    k("n", "<leader>cK", function()
-      if _G.fetch_and_explain_docs then
-        _G.fetch_and_explain_docs()
+    -- Alternative: LSP-based (fallback if reflection fails)
+    k("n", "<leader>co", function()
+      if _G.fetch_all_csharp_overloads then
+        _G.fetch_all_csharp_overloads()
       else
-        vim.notify("Loading docs plugin...", vim.log.levels.WARN)
+        vim.notify("Comprehensive overloads plugin not loaded yet.", vim.log.levels.WARN)
       end
-    end, { desc = "AI Explain Function" })
+    end, { desc = "C# Overloads (LSP Fallback)" })
   end,
 }
