@@ -56,24 +56,29 @@ return {
       }
 
       -- 4. Keymaps
-      vim.keymap.set("n", "<F5>", function()
-        dap.continue()
-      end, { desc = "Debug: Continue/Start" })
-      vim.keymap.set("n", "<F10>", function()
-        dap.step_over()
-      end, { desc = "Debug: Step Over" })
-      vim.keymap.set("n", "<F11>", function()
-        dap.step_into()
-      end, { desc = "Debug: Step Into" })
-      vim.keymap.set("n", "<F12>", function()
-        dap.step_out()
-      end, { desc = "Debug: Step Out" })
+      -- Primary debug controls
       vim.keymap.set("n", "<leader>b", function()
         dap.toggle_breakpoint()
       end, { desc = "Debug: Toggle Breakpoint" })
-      vim.keymap.set("n", "<leader>B", function()
+      vim.keymap.set("n", "<leader>dB", function()
         dap.set_breakpoint(vim.fn.input("Breakpoint condition: "))
       end, { desc = "Debug: Conditional Breakpoint" })
+
+      -- Debug flow controls (replaces F-keys for better ergonomics)
+      vim.keymap.set("n", "<leader>dc", function()
+        dap.continue()
+      end, { desc = "Debug: Continue/Start" })
+      vim.keymap.set("n", "<leader>dn", function()
+        dap.step_over()
+      end, { desc = "Debug: Step Over (Next)" })
+      vim.keymap.set("n", "<leader>di", function()
+        dap.step_into()
+      end, { desc = "Debug: Step Into" })
+      vim.keymap.set("n", "<leader>do", function()
+        dap.step_out()
+      end, { desc = "Debug: Step Out" })
+
+      -- Debug UI
       vim.keymap.set("n", "<leader>du", function()
         dapui.toggle()
       end, { desc = "Debug: Toggle UI" })

@@ -58,7 +58,9 @@ local function create_window(lines, title, symbol)
 
   -- Gemini AI
   vim.keymap.set("n", "A", function()
-    if not last_docs_text then return end
+    if not last_docs_text then
+      return
+    end
     if _G.send_request then
       local prompt = string.format(
         "Explain all these C# overloads for `%s` like a senior engineer:\n\n"
@@ -208,7 +210,10 @@ function M.get_overloads()
       end, bufnr)
       return
     else
-      vim.notify("Unknown type for symbol: " .. symbol .. ". Add to TYPE_MAP or ensure LSP is attached.", vim.log.levels.WARN)
+      vim.notify(
+        "Unknown type for symbol: " .. symbol .. ". Add to TYPE_MAP or ensure LSP is attached.",
+        vim.log.levels.WARN
+      )
       return
     end
   end
@@ -232,7 +237,9 @@ function M.call_extractor(type_name, symbol)
   vim.fn.jobstart(cmd, {
     stdout_buffered = true,
     on_stdout = function(_, data)
-      if not data or #data == 0 then return end
+      if not data or #data == 0 then
+        return
+      end
 
       local json_str = table.concat(data, "\n")
       local ok, result = pcall(vim.json.decode, json_str)

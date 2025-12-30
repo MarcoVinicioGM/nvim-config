@@ -56,14 +56,6 @@ return {
 
       -- === 4. TOOLS ===
       {
-        "<leader>ae",
-        function()
-          _G.ask_gemini("gemini-3-flash-preview", "explain")
-        end,
-        mode = { "n", "v" },
-        desc = "AI: Flash Explain",
-      },
-      {
         "<leader>ag",
         function()
           _G.ask_gemini("gemini-3-pro-preview", "refactor")

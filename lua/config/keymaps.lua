@@ -4,6 +4,9 @@
 --
 -- -- lua/config/keymaps.lua
 
+-- Line Diagnostics (moved from LazyVim's <leader>cd to avoid conflict)
+vim.keymap.set("n", "<leader>ld", vim.diagnostic.open_float, { desc = "Line Diagnostics" })
+
 -- "g" + "j" = Go to Next Error
 vim.keymap.set("n", "gj", function()
   vim.diagnostic.goto_next({ severity = nil }) -- Jumps to any error/warning
@@ -56,21 +59,24 @@ end, {})
 -- Keybinding for the command (Optional)
 vim.keymap.set("n", "<leader>gs", "<cmd>GitCloneSparse<cr>", { desc = "Git Sparse Clone" })
 
--- Compile C# Project (dotnet build)
-vim.keymap.set("n", "<leader>cb", function()
-  local cmd = "dotnet build"
-  vim.notify("Building...", vim.log.levels.INFO)
+-- NOTE: .NET Build moved to roslyn.lua (<leader>cb) for vsplit terminal output
 
-  -- Run asynchronously
-  vim.fn.jobstart(cmd, {
-    on_exit = function(_, code)
-      if code == 0 then
-        vim.notify("Build Success!", vim.log.levels.INFO)
-      else
-        vim.notify("Build Failed! Check terminal.", vim.log.levels.ERROR)
-      end
-    end,
-    -- Hook up stdout/stderr if you want to see output in a split,
-    -- but usually the notify is enough for a quick check.
-  })
-end, { desc = "Build .NET Project" })
+-- ==================== GIT KEYMAPS ====================
+-- Fix unnecessary uppercase in git browse commands
+-- LazyVim uses gB for browse (open) and gY for browse (copy)
+-- Remap to lowercase since uppercase is unnecessary shift
+
+-- Delete LazyVim's uppercase versions if they exist
+pcall(vim.keymap.del, "n", "<leader>gB")
+pcall(vim.keymap.del, "n", "<leader>gY")
+
+-- Remap to lowercase
+vim.keymap.set("n", "<leader>go", function()
+  local LazyVimUtil = require("lazyvim.util")
+  LazyVimUtil.lazygit.browse()
+end, { desc = "Git Browse (Open)" })
+
+vim.keymap.set("n", "<leader>gy", function()
+  local LazyVimUtil = require("lazyvim.util")
+  LazyVimUtil.lazygit.browse({ open = false })
+end, { desc = "Git Browse (Copy URL)" })

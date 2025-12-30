@@ -30,8 +30,8 @@ return {
         enable_buffer_test_execution = true,
         noBuild = true,
         mappings = {
-          run_test_from_buffer = { lhs = "<leader>r", desc = "Run test" },
-          debug_test = { lhs = "<leader>d", desc = "Debug test" },
+          run_test_from_buffer = { lhs = "<leader>cr", desc = "C# Run Test" },
+          debug_test = { lhs = "<leader>cD", desc = "C# Debug Test" },
           go_to_file = { lhs = "g", desc = "Go to file" },
         },
       },
@@ -57,18 +57,29 @@ return {
     -- === KEYMAPS ===
     local k = vim.keymap.set
 
-    -- 1. DELETE LAZYVIM BUFFER MAPS
+    -- 1. DELETE LAZYVIM BUFFER MAPS (moved to <leader>v)
     pcall(vim.keymap.del, "n", "<leader>bb")
     pcall(vim.keymap.del, "n", "<leader>bd")
     pcall(vim.keymap.del, "n", "<leader>bD")
+    pcall(vim.keymap.del, "n", "<leader>bo")
     pcall(vim.keymap.del, "n", "<leader>b")
 
-    -- 2. DEBUGGING
+    -- 2. RECREATE BUFFER MAPS UNDER <leader>v (View)
+    k("n", "<leader>vb", "<cmd>e #<cr>", { desc = "Switch to Other Buffer" })
+    k("n", "<leader>vd", function()
+      Snacks.bufdelete()
+    end, { desc = "Delete Buffer" })
+    k("n", "<leader>vo", function()
+      Snacks.bufdelete.other()
+    end, { desc = "Delete Other Buffers" })
+    k("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
+
+    -- 3. DEBUGGING (prioritized for <leader>b)
     k("n", "<leader>b", function()
       require("dap").toggle_breakpoint()
     end, { desc = "Toggle Breakpoint" })
 
-    -- 3. C# ACTIONS
+    -- 4. C# ACTIONS
     k("n", "<leader>cp", function()
       require("easy-dotnet").run_project()
     end, { desc = ".NET Run Project" })
@@ -88,13 +99,7 @@ return {
       require("reflection-docs").get_overloads()
     end, { desc = "C# All Overloads (Reflection - 100% Accurate)" })
 
-    -- Alternative: LSP-based (fallback if reflection fails)
-    k("n", "<leader>co", function()
-      if _G.fetch_all_csharp_overloads then
-        _G.fetch_all_csharp_overloads()
-      else
-        vim.notify("Comprehensive overloads plugin not loaded yet.", vim.log.levels.WARN)
-      end
-    end, { desc = "C# Overloads (LSP Fallback)" })
+    -- NOTE: <leader>co is defined in comprehensive-overloads.lua
+    -- NOTE: <leader>ch is defined in enhanced-csharp-docs.lua
   end,
 }
