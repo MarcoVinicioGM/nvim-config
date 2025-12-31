@@ -1,12 +1,19 @@
 local M = {}
 
--- Gemini pricing per 1M tokens (update these based on current pricing)
+-- Gemini pricing per 1M tokens (current as of Dec 2024)
 local PRICING = {
+	-- Gemini 2.5 models
+	["gemini-2.5-pro"] = { input = 3.50, output = 17.50 },
+	["gemini-2.5-flash"] = { input = 0.35, output = 1.75 },
+	["gemini-2.5-flash-lite"] = { input = 0.075, output = 0.30 },
+	-- Gemini 3.x models
+	["gemini-3-flash"] = { input = 0.50, output = 3.00 },
+	["gemini-3-flash-preview"] = { input = 0.50, output = 3.00 },
+	["gemini-3-pro"] = { input = 1.25, output = 10.00 },
+	["gemini-3-pro-preview"] = { input = 1.25, output = 10.00 },
+	-- Legacy models
 	["gemini-1.5-flash"] = { input = 0.075, output = 0.30 },
 	["gemini-1.5-pro"] = { input = 1.25, output = 5.00 },
-	["gemini-2.0-flash-exp"] = { input = 0.00, output = 0.00 }, -- Free during preview
-	["gemini-exp-1206"] = { input = 0.00, output = 0.00 }, -- Free during preview
-	-- Add more models as needed
 }
 
 -- Fallback pricing for unknown models
@@ -90,9 +97,9 @@ end
 
 -- Main function to make tracked Gemini API call
 function M.call_gemini(opts)
-	local api_key = os.getenv("GEMINI_API_KEY")
+	local api_key = os.getenv("API_KEY")
 	if not api_key then
-		vim.notify("GEMINI_API_KEY not set", vim.log.levels.ERROR)
+		vim.notify("API_KEY not set", vim.log.levels.ERROR)
 		return
 	end
 

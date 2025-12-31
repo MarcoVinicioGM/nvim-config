@@ -97,6 +97,9 @@ return {
       },
     },
     config = function()
+      -- === COST TRACKING ===
+      local tracker = require("utils.gemini-tracker")
+
       -- === STATE MANAGEMENT ===
       local gemini_buf_id = nil
       local gemini_win_id = nil
@@ -337,32 +340,16 @@ return {
       end
 
       _G.send_request = function(model_name, prompt, title_suffix)
-        local api_key = os.getenv("API_KEY")
-        if not api_key then
-          vim.notify("Missing API_KEY", vim.log.levels.ERROR)
-          return
-        end
-
         local timeout = (model_name == "gemini-3-pro") and 20000 or 3000
         vim.notify("Asking " .. model_name .. "...", vim.log.levels.INFO, { title = "Gemini", timeout = timeout })
 
-        local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-          .. model_name
-          .. ":generateContent?key="
-          .. api_key
-
-        require("plenary.curl").post(url, {
-          body = vim.fn.json_encode({ contents = { { parts = { { text = prompt } } } } }),
-          headers = { ["Content-Type"] = "application/json" },
-          callback = vim.schedule_wrap(function(response)
-            if response.status ~= 200 then
-              vim.notify("API Error: " .. tostring(response.status), vim.log.levels.ERROR)
-              return
-            end
-
-            local ok, data = pcall(vim.fn.json_decode, response.body)
-            if not ok or not data or not data.candidates then
-              vim.notify("Failed to parse response", vim.log.levels.ERROR)
+        tracker.call_gemini({
+          model = model_name,
+          prompt = prompt,
+          operation = title_suffix or "Unknown",
+          callback = function(data, error, usage)
+            if error then
+              vim.notify("API Error: " .. error, vim.log.levels.ERROR)
               return
             end
 
@@ -375,7 +362,7 @@ return {
 
             -- Show window with title
             show_gemini_window(" Gemini: " .. title_suffix .. " ")
-          end),
+          end,
         })
       end
     end,

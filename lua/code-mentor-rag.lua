@@ -1,5 +1,6 @@
 local M = {}
 local curl = require("plenary.curl")
+local tracker = require("utils.gemini-tracker")
 
 -- ============================================================
 -- CONFIGURATION
@@ -425,12 +426,6 @@ end
 -- LLM LOGIC
 -- ============================================================
 local function query_llm(prompt, retrieved_chunks, title)
-  local api_key = os.getenv("API_KEY") or os.getenv("GEMINI_API_KEY")
-  if not api_key then
-    vim.notify("Missing API_KEY", vim.log.levels.ERROR)
-    return
-  end
-
   local context = ""
   for _, c in ipairs(retrieved_chunks) do
     context = context .. string.format("### Source: %s\n%s\n\n", c.source, c.text)
@@ -439,23 +434,21 @@ local function query_llm(prompt, retrieved_chunks, title)
   local full_prompt = string.format("Context:\n%s\n\nUser Query:\n%s", context, prompt)
   vim.notify("🤔 Thinking...", vim.log.levels.INFO)
 
-  curl.post(
-    "https://generativelanguage.googleapis.com/v1beta/models/" .. config.model .. ":generateContent?key=" .. api_key,
-    {
-      body = vim.fn.json_encode({ contents = { { parts = { { text = full_prompt } } } } }),
-      headers = { ["Content-Type"] = "application/json" },
-      callback = vim.schedule_wrap(function(res)
-        if res.status ~= 200 then
-          vim.notify("API Error", vim.log.levels.ERROR)
-          return
-        end
-        local data = vim.fn.json_decode(res.body)
-        if data.candidates then
-          M.show_response(data.candidates[1].content.parts[1].text, title)
-        end
-      end),
-    }
-  )
+  tracker.call_gemini({
+    model = config.model,
+    prompt = full_prompt,
+    operation = title:gsub("^%s+", ""):gsub("%s+$", ""), -- Trim spaces
+    callback = function(data, error, usage)
+      if error then
+        vim.notify("API Error: " .. error, vim.log.levels.ERROR)
+        return
+      end
+
+      if data.candidates then
+        M.show_response(data.candidates[1].content.parts[1].text, title)
+      end
+    end,
+  })
 end
 
 function M.review_buffer()

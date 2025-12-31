@@ -47,6 +47,7 @@ return {
     },
     config = function()
       local M = {}
+      local tracker = require("utils.gemini-tracker")
 
       -- ============================================================
       -- CONFIGURATION
@@ -168,34 +169,16 @@ return {
       -- GEMINI API
       -- ============================================================
       local function send_to_gemini(prompt, title, callback)
-        local api_key = os.getenv("API_KEY")
-        if not api_key then
-          vim.notify("Missing API_KEY environment variable", vim.log.levels.ERROR)
-          return
-        end
-
         vim.notify("🎓 Analyzing code...", vim.log.levels.INFO)
 
-        local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-          .. config.model
-          .. ":generateContent?key="
-          .. api_key
-
-        require("plenary.curl").post(url, {
-          body = vim.fn.json_encode({
-            contents = { { parts = { { text = prompt } } } },
-            generationConfig = { maxOutputTokens = 8192 },
-          }),
-          headers = { ["Content-Type"] = "application/json" },
-          callback = vim.schedule_wrap(function(response)
-            if response.status ~= 200 then
-              vim.notify("API Error: " .. response.status, vim.log.levels.ERROR)
-              return
-            end
-
-            local ok, data = pcall(vim.fn.json_decode, response.body)
-            if not ok or not data.candidates then
-              vim.notify("Failed to parse response", vim.log.levels.ERROR)
+        tracker.call_gemini({
+          model = config.model,
+          prompt = prompt,
+          operation = title or "Code Mentor",
+          generation_config = { maxOutputTokens = 8192 },
+          callback = function(data, error, usage)
+            if error then
+              vim.notify("API Error: " .. error, vim.log.levels.ERROR)
               return
             end
 
@@ -206,7 +189,7 @@ return {
             if callback then
               callback(text)
             end
-          end),
+          end,
         })
       end
 

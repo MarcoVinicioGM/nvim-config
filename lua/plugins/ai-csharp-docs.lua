@@ -5,6 +5,8 @@ return {
     ft = { "cs" },
     dependencies = { "nvim-lua/plenary.nvim" },
     config = function()
+      local tracker = require("utils.gemini-tracker")
+
       -- ============================================================
       -- CONFIGURATION
       -- ============================================================
@@ -163,30 +165,16 @@ return {
           signature
         )
 
-        local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-          .. config.model
-          .. ":generateContent?key="
-          .. api_key
-
-        -- The Payload enabling Search
-        local payload = {
-          contents = { { parts = { { text = prompt } } } },
+        tracker.call_gemini({
+          model = config.model,
+          prompt = prompt,
+          operation = "C# AI Docs: " .. signature,
           tools = {
             { google_search_retrieval = {} }, -- This enables the "Grounding" capability
           },
-        }
-
-        require("plenary.curl").post(url, {
-          body = vim.fn.json_encode(payload),
-          headers = { ["Content-Type"] = "application/json" },
-          callback = vim.schedule_wrap(function(response)
-            if response.status ~= 200 then
-              vim.notify("Gemini API Error: " .. response.status .. "\n" .. response.body, vim.log.levels.ERROR)
-              return
-            end
-
-            local ok, data = pcall(vim.fn.json_decode, response.body)
-            if not ok or not data.candidates then
+          callback = function(data, error, usage)
+            if error then
+              vim.notify("Gemini API Error: " .. error, vim.log.levels.ERROR)
               return
             end
 
@@ -204,7 +192,7 @@ return {
 
             local lines = format_result_to_markdown(json_data)
             create_window(lines)
-          end),
+          end,
         })
       end
 

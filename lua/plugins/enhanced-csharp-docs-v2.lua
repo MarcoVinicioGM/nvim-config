@@ -9,6 +9,8 @@ return {
     ft = { "cs" },
     dependencies = { "nvim-lua/plenary.nvim" },
     config = function()
+      local tracker = require("utils.gemini-tracker")
+
       -- ============================================================
       -- CONFIGURATION
       -- ============================================================
@@ -438,41 +440,16 @@ return {
           context_text or ""
         )
 
-        local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-          .. config.ai_model
-          .. ":generateContent?key="
-          .. api_key
-
-        require("plenary.curl").post(url, {
-          body = vim.fn.json_encode({
-            contents = { { parts = { { text = prompt } } } },
-            tools = { { google_search = vim.empty_dict() } },
-            generationConfig = { maxOutputTokens = config.max_output_tokens },
-          }),
-          headers = { ["Content-Type"] = "application/json" },
-          callback = vim.schedule_wrap(function(response)
-            if response.status ~= 200 then
-              vim.notify(
-                "AI Fallback failed: " .. response.status .. "\n" .. (response.body or ""),
-                vim.log.levels.ERROR
-              )
+        tracker.call_gemini({
+          model = config.ai_model,
+          prompt = prompt,
+          operation = "C# Docs: " .. symbol,
+          tools = { { google_search = vim.empty_dict() } },
+          generation_config = { maxOutputTokens = config.max_output_tokens },
+          callback = function(data, error, usage)
+            if error then
+              vim.notify("AI Fallback failed: " .. error, vim.log.levels.ERROR)
               return
-            end
-
-            local ok, data = pcall(vim.fn.json_decode, response.body)
-            if not ok or not data.candidates then
-              vim.notify("Failed to decode API response.", vim.log.levels.ERROR)
-              return
-            end
-
-            -- [CHANGED] Show token usage notification
-            if data.usageMetadata and data.usageMetadata.totalTokenCount then
-              local tokens = data.usageMetadata.totalTokenCount
-              vim.notify(
-                string.format("Tokens Used: %d", tokens),
-                vim.log.levels.INFO,
-                { title = "AI Stats", timeout = 3000 }
-              )
             end
 
             local raw_text = data.candidates[1].content.parts[1].text
@@ -490,7 +467,7 @@ return {
             state.last_result = { data = json_data, source = "AI" }
             local lines = format_result(json_data, "AI")
             create_window(lines)
-          end),
+          end,
         })
       end
 
