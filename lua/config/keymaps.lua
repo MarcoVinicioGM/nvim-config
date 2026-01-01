@@ -20,7 +20,8 @@ vim.keymap.set("n", "gk", function()
 end, { desc = "Prev Error/Warning" })
 
 -- Quit any window (like the error panel) easily with 'q'
-vim.keymap.set("n", "<leader>q", ":q<cr>", { desc = "Close Window" })
+vim.keymap.set("n", "<leader>q", function() Snacks.bufdelete() end, { desc = "Close Buffer" })
+vim.keymap.set("n", "<leader>w", "<C-w>q", { desc = "Close Window (Split)" })
 -- -- Paste this into lua/config/keymaps.lua
 
 -- Custom Command: Sparse Checkout (Clone Specific Folders)

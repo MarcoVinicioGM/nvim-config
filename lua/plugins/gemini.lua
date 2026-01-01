@@ -81,10 +81,22 @@ return {
     config = function()
       -- === UNIFIED AI CONFIGURATION ===
       local ai = require("config.ai")
+      local Ui = require("utils.ui-helpers")
 
       -- === STATE MANAGEMENT ===
-      local gemini_buf_id = nil
-      local gemini_win_id = nil
+      local buf_mgr = Ui.create_buffer_manager("Gemini")
+      local win_mgr = Ui.create_window_manager(buf_mgr)
+
+      _G.gemini_ask_followup = function()
+        local buf = buf_mgr.get()
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        local context = table.concat(lines, "\n")
+        vim.ui.input({ prompt = "Follow-up: " }, function(input)
+          if not input or input == "" then return end
+          local prompt = "PREVIOUS CONTEXT:\n" .. context .. "\n\nUSER FOLLOW-UP QUESTION:\n" .. input
+          _G.send_request(last_model, prompt, "Follow Up", 0.7)
+        end)
+      end
 
       -- 1. BUFFER HELPER
       local function get_gemini_buf()
@@ -225,14 +237,11 @@ return {
 
       -- 8. MAIN LOGIC
       _G.ask_gemini = function(model_name, intent)
-        -- Determine temperature based on intent
-        local temperature = 0.7 -- default
+        local temperature = 0.7
 
         if intent == "ask_general" then
           vim.ui.input({ prompt = "Ask AI (" .. model_name .. "): " }, function(input)
-            if not input or input == "" then
-              return
-            end
+            if not input or input == "" then return end
             _G.send_request(model_name, input, "General Question", temperature)
           end)
           return
@@ -242,69 +251,50 @@ return {
         local filetype = vim.bo.filetype
         local prompt = ""
 
-        if intent == "ask_code" then
-          vim.ui.input({ prompt = "Ask about Code (" .. model_name .. "): " }, function(input)
-            if not input or input == "" then
-              return
-            end
-            local full_prompt = string.format(
-              "Question: %s\n\nFiletype: %s\nError Context: %s\n\nCode:\n%s",
-              input,
-              filetype,
-              errors,
-              code
-            )
-            _G.send_request(model_name, full_prompt, "Code Question", temperature)
-          end)
-          return
-        end
-
-        if intent == "test" then
-          temperature = 0.2 -- Slight creativity for test cases
-          prompt = string.format(
-            "Write a Unit Test for this %s code. Use standard libs. Include edge cases.\n\nCode:\n%s",
-            filetype,
-            code
-          )
-        elseif intent == "docstring" then
-          prompt =
-            string.format("Write a %s Docstring/XML comment. Return ONLY the comment.\n\nCode:\n%s", filetype, code)
-        elseif intent == "refactor" then
-          prompt = string.format(
-            "Refactor this %s code for performance/readability. Explain changes.\n\nCode:\n%s",
-            filetype,
-            code
-          )
-        else
-          -- "explain" (Default <leader>A) - YOUR ORIGINAL DETAILED PROMPTS
-          temperature = 0.1 -- Precision for explanations
-          if errors ~= "" then
-            -- === SCENARIO 1: ERROR (ROBUST FIX) ===
-            prompt = string.format(
-              "Act as a Senior Code Reviewer fixing a bug in %s.\n"
-                .. "1. **Diagnosis**: Explain the root cause in 2 clear sentences.\n"
-                .. "2. **The Fix**: Provide ONLY the corrected lines.\n"
-                .. "3. **Best Practice**: Briefly mention how to prevent this.\n"
-                .. "Format in Markdown.\n\nError: %s\nCode Context:\n%s",
-              filetype,
-              errors,
-              code
-            )
-          else
-            -- === SCENARIO 2: GOOD CODE (SENIOR REVIEW) ===
-            prompt = string.format(
-              "Analyze this %s code as a Senior Engineer performing a high-level review.\n"
-                .. "1. **Architecture**: One sentence summary of the goal.\n"
-                .. "2. **Critical Mechanics**: List 3-4 bullet points focusing ONLY on the complex logic (e.g. memory, syscalls, algorithms, protocol details). Skip basic syntax (no 'if' or 'print' explanations).\n"
-                .. "3. **Gotchas**: Mention potential runtime issues (permissions, race conditions) in 1 sentence.\n"
-                .. "Keep it dense, professional, and under 15 lines of text.\n\nCode:\n%s",
-              filetype,
-              code
-            )
+        -- WRAPPER STARTS HERE
+        require("utils.lsp-context").get_implementation_context(function(impl_code, source_lbl)
+          if impl_code then
+            code = code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
+            vim.notify("🔗 Linked context added", vim.log.levels.INFO)
           end
-        end
 
-        _G.send_request(model_name, prompt, intent, temperature)
+          if intent == "ask_code" then
+            vim.ui.input({ prompt = "Ask about Code (" .. model_name .. "): " }, function(input)
+              if not input or input == "" then return end
+              local full_prompt = string.format(
+                "Question: %s\n\nFiletype: %s\nError Context: %s\n\nCode:\n%s",
+                input, filetype, errors, code
+              )
+              _G.send_request(model_name, full_prompt, "Code Question", temperature)
+            end)
+            return
+          end
+
+          if intent == "test" then
+            temperature = 0.2
+            prompt = string.format("Write a Unit Test for this %s code. Use standard libs. Include edge cases.\n\nCode:\n%s", filetype, code)
+          elseif intent == "docstring" then
+            prompt = string.format("Write a %s Docstring/XML comment. Return ONLY the comment.\n\nCode:\n%s", filetype, code)
+          elseif intent == "refactor" then
+            prompt = string.format("Refactor this %s code for performance/readability. Explain changes.\n\nCode:\n%s", filetype, code)
+          else
+            -- "explain"
+            temperature = 0.1
+            if errors ~= "" then
+              prompt = string.format(
+                "Act as a Senior Code Reviewer fixing a bug in %s.\n1. **Diagnosis**: Explain root cause.\n2. **The Fix**: Provide corrected lines.\n3. **Best Practice**: Prevention.\n\nError: %s\nCode Context:\n%s",
+                filetype, errors, code
+              )
+            else
+              prompt = string.format(
+                "Analyze this %s code as a Senior Engineer.\n1. **Architecture**: Goal summary.\n2. **Critical Mechanics**: Complex logic details.\n3. **Gotchas**: Runtime issues.\n\nCode:\n%s",
+                filetype, code
+              )
+            end
+          end
+
+          _G.send_request(model_name, prompt, intent, temperature)
+        end) -- CLOSING THE WRAPPER HERE
       end
 
       _G.generate_commit_message = function()
@@ -328,6 +318,7 @@ return {
       end
 
       _G.send_request = function(model_name, prompt, title_suffix, temperature)
+        last_model = model_name
         local timeout = (model_name == "google/gemini-3-flash-preview") and 20000 or 3000
         vim.notify("Asking AI...", vim.log.levels.INFO, { title = "AI", timeout = timeout })
 
@@ -351,6 +342,7 @@ return {
 
             -- Show window with title
             show_gemini_window(" AI: " .. title_suffix .. " ")
+            vim.keymap.set("n", "a", _G.gemini_ask_followup, { buffer = buf_mgr.get(), desc = "Ask Follow-up", silent = true })
           end,
         })
       end

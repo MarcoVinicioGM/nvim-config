@@ -1,5 +1,5 @@
 -- enhanced-csharp-docs-v2.lua
--- Hybrid Documentation System (v6 - With File-Based Caching)
+-- Hybrid Documentation System (v7 - Fixed)
 -- Logic: Cache -> Local Reflection (Fast) -> Fallback to Gemini Grounding (Official Docs)
 
 return {
@@ -21,7 +21,7 @@ return {
         cache_ttl = 60 * 60 * 24 * 90, -- 90 days in seconds
         window_width = 0.85,
         window_height = 0.85,
-        ai_model = "openai/gpt-oss-120b", -- Docs model: 343 TPS speed
+        ai_model = "openai/gpt-oss-120b",
         max_output_tokens = 4096,
       }
 
@@ -30,6 +30,7 @@ return {
         win = nil,
         last_result = nil,
         show_table = true,
+        request_id = 0, -- Track active request to prevent stale updates
       }
 
       -- ============================================================
@@ -38,13 +39,9 @@ return {
       local Cache = {}
 
       function Cache.get_path(key)
-        -- Create safe filename from key using simple hash
-        local hash = 0
-        local bit = require("bit")
-        for i = 1, #key do
-          hash = bit.band(bit.lshift(hash, 5) - hash + key:byte(i), 0xFFFFFFFF)
-        end
-        return config.cache_dir .. "/" .. string.format("%08x", hash) .. ".json"
+        -- Use SHA256 for collision-resistant hashing
+        local hash = vim.fn.sha256(key):sub(1, 16)
+        return config.cache_dir .. "/" .. hash .. ".json"
       end
 
       function Cache.ensure_dir()
@@ -329,7 +326,6 @@ return {
         close_window()
         state.buf = vim.api.nvim_create_buf(false, true)
 
-        -- Flatten any embedded newlines in the lines table
         local flat_lines = flatten_lines(lines)
 
         vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, flat_lines)
@@ -373,12 +369,20 @@ return {
       end
 
       -- ============================================================
-      -- 3. AI FALLBACK SYSTEM (Gemini + Grounding)
+      -- 3. AI FALLBACK SYSTEM
       -- ============================================================
-      local function fetch_ai_fallback(symbol, context_text)
-        -- Check cache first
+      local function fetch_ai_fallback(symbol, context_text, current_request_id)
+        -- Check for stale request before starting
+        if current_request_id ~= state.request_id then
+          return
+        end
+
         local cached = Cache.get(symbol, context_text)
         if cached then
+          -- Check again before updating UI
+          if current_request_id ~= state.request_id then
+            return
+          end
           vim.notify("📦 Loaded from cache", vim.log.levels.INFO)
           state.last_result = { data = cached, source = "AI" }
           local lines = format_result(cached, "AI")
@@ -388,104 +392,127 @@ return {
 
         vim.notify("⚡ Searching Official Microsoft Docs...", vim.log.levels.INFO)
 
-        local prompt = string.format(
-          [[
-          TASK: Generate comprehensive documentation for the C# symbol: %s
+        require("utils.lsp-context").get_implementation_context(function(impl_code, _)
+          -- Check for stale request after async operation
+          if current_request_id ~= state.request_id then
+            return
+          end
 
-          CONTEXT: %s
+          local full_context = context_text
+          if impl_code then
+            full_context = full_context .. "\n\nSource Code of " .. symbol .. ":\n" .. impl_code
+          end
 
-          INSTRUCTIONS:
-          Based on your knowledge of the official Microsoft Learn documentation, generate a JSON object matching this structure EXACTLY.
-          Ensure "groups", "parameters", and "returns" are populated for the 3 most important overloads.
-          Return ONLY valid JSON, no markdown formatting, no additional text.
+          local prompt = string.format(
+            [[
+TASK: Generate comprehensive documentation for the C# symbol: %s
 
-          JSON Structure:
-          {
-            "symbol": "MethodName",
-            "type": "ContainingType",
-            "sourceUrl": "https://learn.microsoft.com/...",
-            "overloadCount": 3,
-            "typeDescription": "Summary",
-            "quickStart": "One sentence summary",
-            "mostCommon": "Signature of most common",
-            "commonPatterns": [ { "title": "Name", "description": "Desc", "example": "code" } ],
-            "comparisonTable": [ { "signature": "ShortSig", "useCase": "When", "performance": "High", "complexity": "Low" } ],
-            "groups": [
-              {
-                "category": "Main Overloads",
-                "description": "Primary usage",
-                "overloads": [
-                  {
-                    "shortSignature": "Method(int)",
-                    "signature": "public void Method(int i)",
-                    "summary": "Summary",
-                    "useCase": "Usage",
-                    "performanceRating": 3,
-                    "tags": ["tag"],
-                    "parameters": [ { "name": "i", "type": "int", "description": "Desc", "isOptional": false } ],
-                    "returns": "void"
-                  }
-                ]
-              }
-            ]
-          }
-        ]],
-          symbol,
-          context_text or ""
-        )
+CONTEXT: %s
 
-        ai.call_ai({
-          model = config.ai_model,
-          prompt = prompt,
-          temperature = 0.0, -- Documentation lookups must be deterministic and hallucination-free
-          operation = "C# Docs: " .. symbol,
-          show_notification = false, -- Don't show default notification
-          callback = function(data, error, usage)
-            if error then
-              vim.notify("AI Fallback failed: " .. error, vim.log.levels.ERROR)
-              return
-            end
+INSTRUCTIONS:
+Based on your knowledge of the official Microsoft Learn documentation, generate a JSON object matching this structure EXACTLY.
+Ensure "groups", "parameters", and "returns" are populated for the 3 most important overloads.
+Return ONLY valid JSON, no markdown formatting, no additional text.
 
-            -- Extract text from response
-            local raw_text = data.text or ""
+JSON Structure:
+{
+  "symbol": "MethodName",
+  "type": "ContainingType",
+  "sourceUrl": "https://learn.microsoft.com/...",
+  "overloadCount": 3,
+  "typeDescription": "Summary",
+  "quickStart": "One sentence summary",
+  "mostCommon": "Signature of most common",
+  "commonPatterns": [ { "title": "Name", "description": "Desc", "example": "code" } ],
+  "comparisonTable": [ { "signature": "ShortSig", "useCase": "When", "performance": "High", "complexity": "Low" } ],
+  "groups": [
+    {
+      "category": "Main Overloads",
+      "description": "Primary usage",
+      "overloads": [
+        {
+          "shortSignature": "Method(int)",
+          "signature": "public void Method(int i)",
+          "summary": "Summary",
+          "useCase": "Usage",
+          "performanceRating": 3,
+          "tags": ["tag"],
+          "parameters": [ { "name": "i", "type": "int", "description": "Desc", "isOptional": false } ],
+          "returns": "void"
+        }
+      ]
+    }
+  ]
+}
+]],
+            symbol,
+            full_context or ""
+          )
 
-            -- Clean up response (remove markdown code blocks, extra whitespace)
-            raw_text = raw_text:gsub("```json", ""):gsub("```", ""):gsub("^%s+", ""):gsub("%s+$", "")
+          ai.call_ai({
+            model = config.ai_model,
+            prompt = prompt,
+            temperature = 0.0,
+            operation = "C# Docs: " .. symbol,
+            show_notification = false,
+            callback = function(data, error, usage)
+              -- Check for stale request in callback
+              if current_request_id ~= state.request_id then
+                return
+              end
 
-            -- Try to parse JSON
-            local json_ok, json_data = pcall(vim.fn.json_decode, raw_text)
-            if not json_ok then
-              -- Show the raw response for debugging
-              vim.notify(
-                string.format("Failed to parse AI response.\nFirst 200 chars: %s", raw_text:sub(1, 200)),
-                vim.log.levels.ERROR
-              )
-              return
-            end
+              if error then
+                vim.schedule(function()
+                  vim.notify("AI Fallback failed: " .. error, vim.log.levels.ERROR)
+                end)
+                return
+              end
 
-            -- Validate required fields
-            if not json_data.symbol or not json_data.type then
-              vim.notify("AI response missing required fields (symbol or type)", vim.log.levels.ERROR)
-              return
-            end
+              local raw_text = data.text or ""
+              raw_text = raw_text:gsub("```json", ""):gsub("```", ""):gsub("^%s+", ""):gsub("%s+$", "")
 
-            -- Save to cache
-            Cache.set(symbol, context_text, json_data)
+              local json_ok, json_data = pcall(vim.fn.json_decode, raw_text)
+              if not json_ok then
+                vim.schedule(function()
+                  vim.notify(
+                    string.format("Failed to parse AI response.\nFirst 200 chars: %s", raw_text:sub(1, 200)),
+                    vim.log.levels.ERROR
+                  )
+                end)
+                return
+              end
 
-            -- Show success notification with cost
-            if usage and usage.cost then
-              vim.notify(
-                string.format("📚 C# Docs: %s | Cost: $%.6f", symbol, usage.cost),
-                vim.log.levels.INFO
-              )
-            end
+              if not json_data.symbol or not json_data.type then
+                vim.schedule(function()
+                  vim.notify("AI response missing required fields", vim.log.levels.ERROR)
+                end)
+                return
+              end
 
-            state.last_result = { data = json_data, source = "AI" }
-            local lines = format_result(json_data, "AI")
-            create_window(lines)
-          end,
-        })
-      end
+              Cache.set(symbol, context_text, json_data)
+
+              -- Final stale check before UI update
+              if current_request_id ~= state.request_id then
+                return
+              end
+
+              vim.schedule(function()
+                if current_request_id ~= state.request_id then
+                  return
+                end
+
+                if usage and usage.cost then
+                  vim.notify(string.format("📚 C# Docs: %s | Cost: $%.6f", symbol, usage.cost), vim.log.levels.INFO)
+                end
+
+                state.last_result = { data = json_data, source = "AI" }
+                local lines = format_result(json_data, "AI")
+                create_window(lines)
+              end)
+            end,
+          })
+        end)
+      end -- Properly closed fetch_ai_fallback
 
       -- ============================================================
       -- 4. MAIN ORCHESTRATOR
@@ -497,19 +524,31 @@ return {
           return
         end
 
+        -- Increment request ID to invalidate any in-flight requests
+        state.request_id = state.request_id + 1
+        local current_request_id = state.request_id
+
         local bufnr = vim.api.nvim_get_current_buf()
 
         TypeResolver.resolve(bufnr, symbol, function(type_name)
+          -- Check for stale request
+          if current_request_id ~= state.request_id then
+            return
+          end
+
           if not type_name then
             TypeResolver.get_hover_text(bufnr, function(hover_text)
-              fetch_ai_fallback(symbol, hover_text)
+              if current_request_id ~= state.request_id then
+                return
+              end
+              fetch_ai_fallback(symbol, hover_text, current_request_id)
             end)
             return
           end
 
           local proj_file = config.extractor_path .. "/EnhancedExtractor.csproj"
           if vim.fn.filereadable(proj_file) == 0 then
-            fetch_ai_fallback(symbol, "Type: " .. type_name)
+            fetch_ai_fallback(symbol, "Type: " .. type_name, current_request_id)
             return
           end
 
@@ -522,38 +561,81 @@ return {
             vim.fn.shellescape(symbol)
           )
 
+          local stdout_chunks = {}
+          local stderr_chunks = {}
+          local job_completed = false
+
           vim.fn.jobstart(cmd, {
             stdout_buffered = true,
             stderr_buffered = true,
             on_stdout = function(_, data)
-              if not data or #data == 0 then
-                return
-              end
-              local json_str = table.concat(data, "\n")
-              if json_str:match("^%s*$") then
-                return
-              end
-
-              local ok, result = pcall(vim.fn.json_decode, json_str)
-              if ok then
-                state.last_result = { data = result, source = "Local" }
-                local lines = format_result(result, "Local")
-                vim.schedule(function()
-                  create_window(lines)
-                end)
-              else
-                vim.schedule(function()
-                  fetch_ai_fallback(symbol, "Type: " .. type_name)
-                end)
+              if data then
+                for _, line in ipairs(data) do
+                  if line ~= "" then
+                    table.insert(stdout_chunks, line)
+                  end
+                end
               end
             end,
             on_stderr = function(_, data)
-              local err = table.concat(data, "\n")
-              if err and #err > 0 and err:match("%S") then
-                vim.schedule(function()
-                  fetch_ai_fallback(symbol, "Type: " .. type_name)
-                end)
+              if data then
+                for _, line in ipairs(data) do
+                  if line ~= "" then
+                    table.insert(stderr_chunks, line)
+                  end
+                end
               end
+            end,
+            on_exit = function(_, exit_code)
+              -- Prevent double-processing
+              if job_completed then
+                return
+              end
+              job_completed = true
+
+              -- Check for stale request
+              if current_request_id ~= state.request_id then
+                return
+              end
+
+              vim.schedule(function()
+                -- Final stale check in scheduled context
+                if current_request_id ~= state.request_id then
+                  return
+                end
+
+                local json_str = table.concat(stdout_chunks, "\n")
+
+                -- Check exit code first
+                if exit_code ~= 0 then
+                  local err_msg = table.concat(stderr_chunks, "\n")
+                  -- Only log actual errors, not warnings
+                  if err_msg:match("error") or err_msg:match("Error") or err_msg:match("Exception") then
+                    vim.notify(
+                      string.format("Local extractor failed (exit %d), falling back to AI", exit_code),
+                      vim.log.levels.DEBUG
+                    )
+                  end
+                  fetch_ai_fallback(symbol, "Type: " .. type_name, current_request_id)
+                  return
+                end
+
+                -- Validate we have actual JSON output
+                if json_str:match("^%s*$") or json_str == "" then
+                  fetch_ai_fallback(symbol, "Type: " .. type_name, current_request_id)
+                  return
+                end
+
+                local ok, result = pcall(vim.fn.json_decode, json_str)
+                if ok and result and result.symbol then
+                  state.last_result = { data = result, source = "Local" }
+                  local lines = format_result(result, "Local")
+                  create_window(lines)
+                else
+                  -- JSON parse failed or missing required fields
+                  fetch_ai_fallback(symbol, "Type: " .. type_name, current_request_id)
+                end
+              end)
             end,
           })
         end)

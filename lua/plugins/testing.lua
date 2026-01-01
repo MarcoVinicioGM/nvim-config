@@ -18,7 +18,7 @@ return {
       adapters = {
         ["neotest-dotnet"] = {
           -- Discovery mode: Use test attributes to find tests (supports xUnit, NUnit, MSTest)
-          discovery_root = "project",
+          discovery_root = "solution",
         },
       },
     },

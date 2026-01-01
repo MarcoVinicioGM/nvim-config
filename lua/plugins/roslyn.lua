@@ -14,6 +14,15 @@ return {
         roslynator_enabled = true,
         config = {
           capabilities = require("blink.cmp").get_lsp_capabilities(),
+          handlers = {
+            ["textDocument/publishDiagnostics"] = vim.lsp.with(
+              vim.lsp.diagnostic.on_publish_diagnostics, {
+                filter = function(diagnostic)
+                  return diagnostic.code ~= "IDE0001"
+                end,
+              }
+            ),
+          },
           settings = {
             ["csharp|inlay_hints"] = {
               csharp_enable_inlay_hints_for_implicit_object_creation = true,
@@ -30,8 +39,8 @@ return {
         enable_buffer_test_execution = true,
         noBuild = true,
         mappings = {
-          run_test_from_buffer = { lhs = "<leader>cr", desc = "C# Run Test" },
-          debug_test = { lhs = "<leader>cD", desc = "C# Debug Test" },
+          run_test_from_buffer = { lhs = "<leader>ct", desc = "C# Run Test" },
+          debug_test = { lhs = "<leader>cT", desc = "C# Debug Test" },
           go_to_file = { lhs = "g", desc = "Go to file" },
         },
       },
