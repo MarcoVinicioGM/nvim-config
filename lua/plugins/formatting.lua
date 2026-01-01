@@ -35,10 +35,6 @@ return {
       ruff_format = {
         prepend_args = { "--line-length", "80" },
       },
-      -- Python: Force Black to 80 chars
-      black = {
-        prepend_args = { "--line-length", "80" },
-      },
       -- JS/TS: Force Prettier to 80 chars
       prettier = {
         prepend_args = { "--print-width", "80" },

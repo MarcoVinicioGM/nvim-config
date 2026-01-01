@@ -9,7 +9,7 @@ return {
     ft = { "cs" },
     dependencies = { "nvim-lua/plenary.nvim" },
     config = function()
-      local tracker = require("utils.gemini-tracker")
+      local ai = require("config.ai")
 
       -- ============================================================
       -- CONFIGURATION
@@ -21,7 +21,7 @@ return {
         cache_ttl = 60 * 60 * 24 * 90, -- 90 days in seconds
         window_width = 0.85,
         window_height = 0.85,
-        ai_model = "gemini-3-flash-preview",
+        ai_model = "openai/gpt-oss-120b", -- Docs model: 343 TPS speed
         max_output_tokens = 4096,
       }
 
@@ -386,25 +386,19 @@ return {
           return
         end
 
-        local api_key = os.getenv("API_KEY")
-        if not api_key then
-          vim.notify("API_KEY missing. Cannot perform AI fallback.", vim.log.levels.ERROR)
-          return
-        end
-
         vim.notify("⚡ Searching Official Microsoft Docs...", vim.log.levels.INFO)
 
         local prompt = string.format(
           [[
-          TASK: Search for the OFFICIAL Microsoft Learn documentation for: %s
-          
+          TASK: Generate comprehensive documentation for the C# symbol: %s
+
           CONTEXT: %s
-          
+
           INSTRUCTIONS:
-          1. Use Google Search to find the official "learn.microsoft.com" page.
-          2. READ the content.
-          3. Generate a JSON object matching this structure EXACTLY. Ensure "groups", "parameters", and "returns" are populated for the 3 most important overloads.
-          
+          Based on your knowledge of the official Microsoft Learn documentation, generate a JSON object matching this structure EXACTLY.
+          Ensure "groups", "parameters", and "returns" are populated for the 3 most important overloads.
+          Return ONLY valid JSON, no markdown formatting, no additional text.
+
           JSON Structure:
           {
             "symbol": "MethodName",
@@ -422,8 +416,8 @@ return {
                 "description": "Primary usage",
                 "overloads": [
                   {
-                    "shortSignature": "Method(int)", 
-                    "signature": "public void Method(int i)", 
+                    "shortSignature": "Method(int)",
+                    "signature": "public void Method(int i)",
                     "summary": "Summary",
                     "useCase": "Usage",
                     "performanceRating": 3,
@@ -440,29 +434,51 @@ return {
           context_text or ""
         )
 
-        tracker.call_gemini({
+        ai.call_ai({
           model = config.ai_model,
           prompt = prompt,
+          temperature = 0.0, -- Documentation lookups must be deterministic and hallucination-free
           operation = "C# Docs: " .. symbol,
-          tools = { { google_search = vim.empty_dict() } },
-          generation_config = { maxOutputTokens = config.max_output_tokens },
+          show_notification = false, -- Don't show default notification
           callback = function(data, error, usage)
             if error then
               vim.notify("AI Fallback failed: " .. error, vim.log.levels.ERROR)
               return
             end
 
-            local raw_text = data.candidates[1].content.parts[1].text
+            -- Extract text from response
+            local raw_text = data.text or ""
+
+            -- Clean up response (remove markdown code blocks, extra whitespace)
             raw_text = raw_text:gsub("```json", ""):gsub("```", ""):gsub("^%s+", ""):gsub("%s+$", "")
 
+            -- Try to parse JSON
             local json_ok, json_data = pcall(vim.fn.json_decode, raw_text)
             if not json_ok then
-              vim.notify("Failed to parse AI response.", vim.log.levels.ERROR)
+              -- Show the raw response for debugging
+              vim.notify(
+                string.format("Failed to parse AI response.\nFirst 200 chars: %s", raw_text:sub(1, 200)),
+                vim.log.levels.ERROR
+              )
+              return
+            end
+
+            -- Validate required fields
+            if not json_data.symbol or not json_data.type then
+              vim.notify("AI response missing required fields (symbol or type)", vim.log.levels.ERROR)
               return
             end
 
             -- Save to cache
             Cache.set(symbol, context_text, json_data)
+
+            -- Show success notification with cost
+            if usage and usage.cost then
+              vim.notify(
+                string.format("📚 C# Docs: %s | Cost: $%.6f", symbol, usage.cost),
+                vim.log.levels.INFO
+              )
+            end
 
             state.last_result = { data = json_data, source = "AI" }
             local lines = format_result(json_data, "AI")

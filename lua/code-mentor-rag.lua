@@ -1,6 +1,6 @@
 local M = {}
 local curl = require("plenary.curl")
-local tracker = require("utils.gemini-tracker")
+local ai = require("config.ai")
 
 -- ============================================================
 -- CONFIGURATION
@@ -16,7 +16,7 @@ local config = {
 
   embedding_method = "tfidf",
   ollama_model = "nomic-embed-text",
-  model = "gemini-3-flash-preview",
+  model = "openai/gpt-5-nano", -- RAG model: precision & value
 }
 
 -- State now manages the single buffer/window instance better
@@ -434,9 +434,10 @@ local function query_llm(prompt, retrieved_chunks, title)
   local full_prompt = string.format("Context:\n%s\n\nUser Query:\n%s", context, prompt)
   vim.notify("🤔 Thinking...", vim.log.levels.INFO)
 
-  tracker.call_gemini({
+  ai.call_ai({
     model = config.model,
     prompt = full_prompt,
+    temperature = 0.1, -- RAG needs precision, not creativity
     operation = title:gsub("^%s+", ""):gsub("%s+$", ""), -- Trim spaces
     callback = function(data, error, usage)
       if error then
@@ -444,8 +445,8 @@ local function query_llm(prompt, retrieved_chunks, title)
         return
       end
 
-      if data.candidates then
-        M.show_response(data.candidates[1].content.parts[1].text, title)
+      if data.text then
+        M.show_response(data.text, title)
       end
     end,
   })

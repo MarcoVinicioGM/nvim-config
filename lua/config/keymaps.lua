@@ -76,6 +76,11 @@ vim.keymap.set("n", "<leader>go", function()
   LazyVimUtil.lazygit.browse()
 end, { desc = "Git Browse (Open)" })
 
+-- Force a "Project Health Check"
+vim.keymap.set("n", "<leader>XP", function()
+  require("trouble").toggle({ mode = "workspace_diagnostics" })
+end, { desc = "Project Health Check" })
+
 vim.keymap.set("n", "<leader>gy", function()
   local LazyVimUtil = require("lazyvim.util")
   LazyVimUtil.lazygit.browse({ open = false })

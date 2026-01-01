@@ -1,11 +1,14 @@
 return {
-  -- 1. Disable Noice's LSP handlers completely
+  -- 1. Disable Noice's LSP handlers and notifications completely
   {
     "folke/noice.nvim",
     opts = {
       lsp = {
         hover = { enabled = false },
         signature = { enabled = false },
+      },
+      notify = {
+        enabled = false,
       },
     },
   },

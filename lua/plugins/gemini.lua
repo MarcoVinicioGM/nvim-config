@@ -12,35 +12,17 @@ return {
       {
         "<leader>A",
         function()
-          _G.ask_gemini("gemini-3-flash-preview", "explain")
+          _G.ask_gemini("google/gemini-3-flash-preview", "explain")
         end,
         mode = { "n", "v" },
-        desc = "AI: Explain/Fix (Lite)",
+        desc = "AI: Explain/Fix (Powerful)",
       },
 
-      -- === 2. GENERAL QUESTIONS ===
-      {
-        "<leader>ap",
-        function()
-          _G.ask_gemini("gemini-3-flash-preview", "ask_general")
-        end,
-        mode = { "n", "v" },
-        desc = "AI: Ask General (Flash)",
-      },
-      {
-        "<leader>aP",
-        function()
-          _G.ask_gemini("gemini-3-pro-preview", "ask_general")
-        end,
-        mode = { "n", "v" },
-        desc = "AI: Ask General (Pro)",
-      },
-
-      -- === 3. CODE QUESTIONS ===
+      -- === 2. CODE QUESTIONS ===
       {
         "<leader>aq",
         function()
-          _G.ask_gemini("gemini-3-flash-preview", "ask_code")
+          _G.ask_gemini("openai/gpt-oss-20b", "ask_code")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask Code (Flash)",
@@ -48,25 +30,25 @@ return {
       {
         "<leader>aQ",
         function()
-          _G.ask_gemini("gemini-3-pro-preview", "ask_code")
+          _G.ask_gemini("google/gemini-3-flash-preview", "ask_code")
         end,
         mode = { "n", "v" },
-        desc = "AI: Ask Code (Pro)",
+        desc = "AI: Ask Code (Powerful)",
       },
 
       -- === 4. TOOLS ===
       {
         "<leader>ag",
         function()
-          _G.ask_gemini("gemini-3-pro-preview", "refactor")
+          _G.ask_gemini("google/gemini-3-flash-preview", "refactor")
         end,
         mode = { "n", "v" },
-        desc = "AI: Pro Refactor",
+        desc = "AI: Powerful Refactor",
       },
       {
         "<leader>at",
         function()
-          _G.ask_gemini("gemini-3-pro-preview", "test")
+          _G.ask_gemini("google/gemini-3-flash-preview", "test")
         end,
         mode = { "n", "v" },
         desc = "AI: Unit Test",
@@ -74,7 +56,7 @@ return {
       {
         "<leader>ad",
         function()
-          _G.ask_gemini("gemini-3-flash-preview", "docstring")
+          _G.ask_gemini("openai/gpt-oss-20b", "docstring")
         end,
         mode = { "n", "v" },
         desc = "AI: Docstring",
@@ -97,8 +79,8 @@ return {
       },
     },
     config = function()
-      -- === COST TRACKING ===
-      local tracker = require("utils.gemini-tracker")
+      -- === UNIFIED AI CONFIGURATION ===
+      local ai = require("config.ai")
 
       -- === STATE MANAGEMENT ===
       local gemini_buf_id = nil
@@ -154,7 +136,7 @@ return {
           row = math.floor((vim.o.lines - height) / 2),
           style = "minimal",
           border = "rounded",
-          title = title or " Gemini AI (Press q to close) ",
+          title = title or " AI (Press q to close) ",
           title_pos = "center",
         })
 
@@ -243,12 +225,15 @@ return {
 
       -- 8. MAIN LOGIC
       _G.ask_gemini = function(model_name, intent)
+        -- Determine temperature based on intent
+        local temperature = 0.7 -- default
+
         if intent == "ask_general" then
-          vim.ui.input({ prompt = "Ask Gemini (" .. model_name .. "): " }, function(input)
+          vim.ui.input({ prompt = "Ask AI (" .. model_name .. "): " }, function(input)
             if not input or input == "" then
               return
             end
-            _G.send_request(model_name, input, "General Question")
+            _G.send_request(model_name, input, "General Question", temperature)
           end)
           return
         end
@@ -269,12 +254,13 @@ return {
               errors,
               code
             )
-            _G.send_request(model_name, full_prompt, "Code Question")
+            _G.send_request(model_name, full_prompt, "Code Question", temperature)
           end)
           return
         end
 
         if intent == "test" then
+          temperature = 0.2 -- Slight creativity for test cases
           prompt = string.format(
             "Write a Unit Test for this %s code. Use standard libs. Include edge cases.\n\nCode:\n%s",
             filetype,
@@ -291,6 +277,7 @@ return {
           )
         else
           -- "explain" (Default <leader>A) - YOUR ORIGINAL DETAILED PROMPTS
+          temperature = 0.1 -- Precision for explanations
           if errors ~= "" then
             -- === SCENARIO 1: ERROR (ROBUST FIX) ===
             prompt = string.format(
@@ -317,7 +304,7 @@ return {
           end
         end
 
-        _G.send_request(model_name, prompt, intent)
+        _G.send_request(model_name, prompt, intent, temperature)
       end
 
       _G.generate_commit_message = function()
@@ -333,19 +320,21 @@ return {
           return
         end
         _G.send_request(
-          "gemini-3-flash-preview",
+          "openai/gpt-oss-20b",
           "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
-          "Commit Message"
+          "Commit Message",
+          0.1 -- Low temperature for precise commit messages
         )
       end
 
-      _G.send_request = function(model_name, prompt, title_suffix)
-        local timeout = (model_name == "gemini-3-pro") and 20000 or 3000
-        vim.notify("Asking " .. model_name .. "...", vim.log.levels.INFO, { title = "Gemini", timeout = timeout })
+      _G.send_request = function(model_name, prompt, title_suffix, temperature)
+        local timeout = (model_name == "google/gemini-3-flash-preview") and 20000 or 3000
+        vim.notify("Asking AI...", vim.log.levels.INFO, { title = "AI", timeout = timeout })
 
-        tracker.call_gemini({
+        ai.call_ai({
           model = model_name,
           prompt = prompt,
+          temperature = temperature, -- Allow custom temperature per intent
           operation = title_suffix or "Unknown",
           callback = function(data, error, usage)
             if error then
@@ -353,7 +342,7 @@ return {
               return
             end
 
-            local text = data.candidates[1].content.parts[1].text
+            local text = data.text
 
             -- Clear and write fresh
             clear_gemini_buf()
@@ -361,7 +350,7 @@ return {
             vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
 
             -- Show window with title
-            show_gemini_window(" Gemini: " .. title_suffix .. " ")
+            show_gemini_window(" AI: " .. title_suffix .. " ")
           end,
         })
       end
