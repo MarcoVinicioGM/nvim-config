@@ -1,6 +1,10 @@
 local M = {}
 local curl = require("plenary.curl")
 local ai = require("config.ai")
+local Ui = require("utils.ui-helpers")
+local buf_mgr = Ui.create_buffer_manager("Mentor")
+buf_mgr.set_filetype("markdown")
+local win_mgr = Ui.create_window_manager(buf_mgr)
 
 -- ============================================================
 -- CONFIGURATION
@@ -339,87 +343,16 @@ local function retrieve_chunks(query, callback)
 end
 
 -- ============================================================
--- WINDOW & BUFFER MANAGEMENT (MATCHING GEMINI.LUA)
+-- WINDOW & BUFFER MANAGEMENT (USING UI HELPERS)
 -- ============================================================
 
--- 1. Buffer Helper: Gets existing or creates new
-local function get_mentor_buf()
-  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
-    return state.buf
-  end
-  state.buf = vim.api.nvim_create_buf(false, true)
-  pcall(vim.api.nvim_buf_set_name, state.buf, "Mentor-Response-" .. state.buf)
-  vim.bo[state.buf].filetype = "markdown"
-  vim.bo[state.buf].bufhidden = "hide"
-  vim.bo[state.buf].swapfile = false
-  return state.buf
+M.show_response = function(text, title)
+  buf_mgr.set_lines(vim.split(text, "\n"))
+  win_mgr.show({ title = title })
 end
 
--- 2. Window Helper: Gets existing or creates new with Wrap/Linebreak
-local function open_mentor_window(title)
-  local buf = get_mentor_buf()
-
-  -- Check if window exists and is valid
-  if state.win and vim.api.nvim_win_is_valid(state.win) then
-    if vim.api.nvim_win_get_buf(state.win) == buf then
-      -- Update title if possible (Neovim 0.9+)
-      pcall(vim.api.nvim_win_set_config, state.win, { title = title, title_pos = "center" })
-      return state.win
-    end
-  end
-
-  local width = math.floor(vim.o.columns * 0.75)
-  local height = math.floor(vim.o.lines * 0.75)
-
-  state.win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    col = math.floor((vim.o.columns - width) / 2),
-    row = math.floor((vim.o.lines - height) / 2),
-    style = "minimal",
-    border = "rounded",
-    title = title or " Mentor ",
-    title_pos = "center",
-  })
-
-  -- === CRITICAL SETTINGS FROM GEMINI.LUA ===
-  vim.wo[state.win].wrap = true
-  vim.wo[state.win].linebreak = true -- Prevents breaking words in half
-  vim.wo[state.win].conceallevel = 2
-  vim.wo[state.win].cursorline = true
-
-  -- Keymaps to close
-  local opts = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set("n", "q", function()
-    if state.win and vim.api.nvim_win_is_valid(state.win) then
-      vim.api.nvim_win_close(state.win, true)
-      state.win = nil
-    end
-  end, opts)
-
-  vim.keymap.set("n", "<Esc>", function()
-    if state.win and vim.api.nvim_win_is_valid(state.win) then
-      vim.api.nvim_win_close(state.win, true)
-      state.win = nil
-    end
-  end, opts)
-
-  return state.win
-end
-
-function M.show_response(text, title)
-  local buf = get_mentor_buf()
-
-  -- Set Content
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
-
-  -- Open/Focus Window
-  local win = open_mentor_window(title)
-  vim.api.nvim_set_current_win(win)
-
-  -- Reset cursor to top
-  pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+function M.toggle_window()
+  win_mgr.toggle({ title = " Mentor " })
 end
 
 -- ============================================================

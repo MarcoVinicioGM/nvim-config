@@ -30,6 +30,10 @@ return {
               csharp_enable_inlay_hints_for_lambda_parameter_types = true,
               csharp_enable_inlay_hints_for_types = true,
             },
+            ["csharp|background_analysis"] = {
+              dotnet_analyzer_diagnostics_scope = "fullSolution",
+              dotnet_compiler_diagnostics_scope = "fullSolution",
+            },
           },
         },
       },
@@ -39,9 +43,11 @@ return {
         enable_buffer_test_execution = true,
         noBuild = true,
         mappings = {
-          run_test_from_buffer = { lhs = "<leader>ct", desc = "C# Run Test" },
-          debug_test = { lhs = "<leader>cT", desc = "C# Debug Test" },
+          run_test_from_buffer = { lhs = "<leader>tr", desc = "Run Test" },
+          debug_test = { lhs = "<leader>td", desc = "Debug Test" },
+          filter_failed_tests = { lhs = "<leader>te", desc = "Filter Failed Tests" },
           go_to_file = { lhs = "g", desc = "Go to file" },
+          run_all = { lhs = "<leader>tA", desc = "Run All Tests" },
         },
       },
       picker = "telescope",
@@ -66,30 +72,30 @@ return {
     -- === KEYMAPS ===
     local k = vim.keymap.set
 
-    -- 1. DELETE LAZYVIM BUFFER MAPS (moved to <leader>v)
-    pcall(vim.keymap.del, "n", "<leader>bb")
-    pcall(vim.keymap.del, "n", "<leader>bd")
-    pcall(vim.keymap.del, "n", "<leader>bD")
-    pcall(vim.keymap.del, "n", "<leader>bo")
-    pcall(vim.keymap.del, "n", "<leader>b")
+    -- 1. DELETE LAZYVIM BUFFER MAPS (moved to <leader>v) -- REMOVED
+    -- pcall(vim.keymap.del, "n", "<leader>bb")
+    -- pcall(vim.keymap.del, "n", "<leader>bd")
+    -- pcall(vim.keymap.del, "n", "<leader>bD")
+    -- pcall(vim.keymap.del, "n", "<leader>bo")
+    -- pcall(vim.keymap.del, "n", "<leader>b")
 
-    -- 2. RECREATE BUFFER MAPS UNDER <leader>v (View)
-    k("n", "<leader>vb", "<cmd>e #<cr>", { desc = "Switch to Other Buffer" })
-    k("n", "<leader>vd", function()
-      Snacks.bufdelete()
-    end, { desc = "Delete Buffer" })
-    k("n", "<leader>vo", function()
-      Snacks.bufdelete.other()
-    end, { desc = "Delete Other Buffers" })
-    k("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
+    -- 2. RECREATE BUFFER MAPS UNDER <leader>v (View) -- REMOVED
+    -- k("n", "<leader>vb", "<cmd>e #<cr>", { desc = "Switch to Other Buffer" })
+    -- k("n", "<leader>vd", function()
+    --   Snacks.bufdelete()
+    -- end, { desc = "Delete Buffer" })
+    -- k("n", "<leader>vo", function()
+    --   Snacks.bufdelete.other()
+    -- end, { desc = "Delete Other Buffers" })
+    -- k("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
 
-    -- 3. DEBUGGING (prioritized for <leader>b)
-    k("n", "<leader>b", function()
-      require("dap").toggle_breakpoint()
-    end, { desc = "Toggle Breakpoint" })
+    -- 3. DEBUGGING (prioritized for <leader>b) -- REMOVED
+    -- k("n", "<leader>b", function()
+    --   require("dap").toggle_breakpoint()
+    -- end, { desc = "Toggle Breakpoint" })
 
     -- 4. C# ACTIONS
-    k("n", "<leader>cp", function()
+    k("n", "<leader>cr", function()
       require("easy-dotnet").run_project()
     end, { desc = ".NET Run Project" })
 
@@ -104,7 +110,7 @@ return {
 
     -- 4. COMPREHENSIVE DOCUMENTATION
     -- Primary: .NET Reflection (100% accurate, full XML docs)
-    k("n", "<leader>ck", function()
+    k("n", "<leader>cd", function()
       require("reflection-docs").get_overloads()
     end, { desc = "C# All Overloads (Reflection - 100% Accurate)" })
 

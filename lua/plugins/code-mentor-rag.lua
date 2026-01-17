@@ -35,6 +35,13 @@ return {
         end,
         desc = "Mentor: Index Info",
       },
+      {
+        "<leader>mo",
+        function()
+          require("code-mentor-rag").toggle_window()
+        end,
+        desc = "Mentor: Open Last Window",
+      },
     },
   },
 }

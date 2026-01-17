@@ -28,36 +28,11 @@ return {
         dapui.close()
       end
 
-      -- 2. Define the C# Adapter
-      dap.adapters.coreclr = {
-        type = "executable",
-        command = vim.fn.stdpath("data") .. "/mason/bin/netcoredbg",
-        args = { "--interpreter=vscode" },
-      }
-
-      -- 3. Configuration Logic
-      dap.configurations.cs = {
-        {
-          type = "coreclr",
-          name = "launch - netcoredbg",
-          request = "launch",
-          program = function()
-            local cwd = vim.fn.getcwd()
-            local d = vim.fn.fnamemodify(cwd, ":t")
-            local possible_dll = vim.fn.glob(cwd .. "/bin/Debug/net*/" .. d .. ".dll", false, true)
-
-            if #possible_dll > 0 then
-              return possible_dll[1]
-            else
-              return vim.fn.input("Path to dll: ", vim.fn.getcwd() .. "/bin/Debug/", "file")
-            end
-          end,
-        },
-      }
+      -- 4. Keymaps
 
       -- 4. Keymaps
       -- Primary debug controls
-      vim.keymap.set("n", "<leader>b", function()
+      vim.keymap.set("n", "<leader>db", function()
         dap.toggle_breakpoint()
       end, { desc = "Debug: Toggle Breakpoint" })
       vim.keymap.set("n", "<leader>dB", function()

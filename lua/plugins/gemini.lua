@@ -17,6 +17,14 @@ return {
         mode = { "n", "v" },
         desc = "AI: Explain/Fix (Powerful)",
       },
+      {
+        "<leader>aa",
+        function()
+          _G.ask_gemini("google/gemini-3-flash-preview", "ask_general")
+        end,
+        mode = { "n", "v" },
+        desc = "AI: Ask (General)",
+      },
 
       -- === 2. CODE QUESTIONS ===
       {
@@ -38,7 +46,7 @@ return {
 
       -- === 4. TOOLS ===
       {
-        "<leader>ag",
+        "<leader>ar",
         function()
           _G.ask_gemini("google/gemini-3-flash-preview", "refactor")
         end,
@@ -54,7 +62,7 @@ return {
         desc = "AI: Unit Test",
       },
       {
-        "<leader>ad",
+        "<leader>aD",
         function()
           _G.ask_gemini("openai/gpt-oss-20b", "docstring")
         end,
@@ -62,7 +70,7 @@ return {
         desc = "AI: Docstring",
       },
       {
-        "<leader>am",
+        "<leader>gm",
         function()
           _G.generate_commit_message()
         end,

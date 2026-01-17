@@ -20,19 +20,14 @@ return {
     end,
     keys = {
       {
-        "<leader>ta",
-        "<cmd>TodoCapture<cr>",
-        desc = "TODO: Quick Capture",
-      },
-      {
-        "<leader>ts",
+        "<leader>st",
         "<cmd>TodoSearch<cr>",
-        desc = "TODO: Search Codebase",
+        desc = "Search: Todo",
       },
       {
-        "<leader>to",
+        "<leader>xt",
         "<cmd>TodoOpen<cr>",
-        desc = "TODO: Open TODO.md",
+        desc = "Todo: Open List",
       },
     },
   },

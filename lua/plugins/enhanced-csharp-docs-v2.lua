@@ -354,8 +354,8 @@ return {
         vim.wo[state.win].cursorline = true
 
         local opts = { buffer = state.buf, silent = true, nowait = true }
-        vim.keymap.set("n", "q", close_window, opts)
-        vim.keymap.set("n", "<Esc>", close_window, opts)
+        vim.keymap.set("n", "q", close_window, { buffer = state.buf, silent = true, nowait = true, desc = "Close Documentation Window" })
+        vim.keymap.set("n", "<Esc>", close_window, { buffer = state.buf, silent = true, nowait = true, desc = "Close Documentation Window" })
         vim.keymap.set("n", "t", function()
           state.show_table = not state.show_table
           if state.last_result then

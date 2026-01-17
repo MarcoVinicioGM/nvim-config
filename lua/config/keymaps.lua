@@ -4,20 +4,10 @@
 --
 -- -- lua/config/keymaps.lua
 
--- Line Diagnostics (moved from LazyVim's <leader>cd to avoid conflict)
-vim.keymap.set("n", "<leader>ld", vim.diagnostic.open_float, { desc = "Line Diagnostics" })
+-- Line Diagnostics (moved from LazyVim's <leader>cd to avoid conflict) -- REMOVED
+-- vim.keymap.set("n", "<leader>ld", vim.diagnostic.open_float, { desc = "Line Diagnostics" })
 
--- "g" + "j" = Go to Next Error
-vim.keymap.set("n", "gj", function()
-  vim.diagnostic.goto_next({ severity = nil }) -- Jumps to any error/warning
-  vim.cmd("norm! zz") -- Centers the screen on the error
-end, { desc = "Next Error/Warning" })
-
--- "g" + "k" = Go to Previous Error
-vim.keymap.set("n", "gk", function()
-  vim.diagnostic.goto_prev({ severity = nil })
-  vim.cmd("norm! zz") -- Centers the screen
-end, { desc = "Prev Error/Warning" })
+-- <leader>lj and <leader>lk REMOVED
 
 -- Quit any window (like the error panel) easily with 'q'
 vim.keymap.set("n", "<leader>q", function() Snacks.bufdelete() end, { desc = "Close Buffer" })
@@ -77,12 +67,40 @@ vim.keymap.set("n", "<leader>go", function()
   LazyVimUtil.lazygit.browse()
 end, { desc = "Git Browse (Open)" })
 
--- Force a "Project Health Check"
-vim.keymap.set("n", "<leader>XP", function()
-  require("trouble").toggle({ mode = "workspace_diagnostics" })
-end, { desc = "Project Health Check" })
+-- Force a "Project Health Check" -- REMOVED
+-- vim.keymap.set("n", "<leader>XP", function()
+--   require("trouble").toggle({ mode = "workspace_diagnostics" })
+-- end, { desc = "Project Health Check" })
+
+-- ============================================================================
+-- DIAGNOSTIC NAVIGATION (Critical Errors Only)
+-- ============================================================================
+
+-- Jump to NEXT "Red" Error (Severity 1)
+vim.keymap.set("n", "]e", function()
+  vim.diagnostic.goto_next({ severity = vim.diagnostic.severity.ERROR })
+  vim.cmd("norm! zz") -- Center screen
+end, { desc = "Next Critical Error" })
+
+-- Jump to PREV "Red" Error (Severity 1)
+vim.keymap.set("n", "[e", function()
+  vim.diagnostic.goto_prev({ severity = vim.diagnostic.severity.ERROR })
+  vim.cmd("norm! zz") -- Center screen
+end, { desc = "Prev Critical Error" })
 
 vim.keymap.set("n", "<leader>gy", function()
   local LazyVimUtil = require("lazyvim.util")
   LazyVimUtil.lazygit.browse({ open = false })
 end, { desc = "Git Browse (Copy URL)" })
+
+-- Remove <leader>K (Keywordprg) - Native 'K' is sufficient
+pcall(vim.keymap.del, "n", "<leader>K")
+
+-- Explorer Mappings (Cleaned up)
+vim.keymap.set("n", "<leader>e", function() Snacks.explorer() end, { desc = "Explorer (Root)" })
+vim.keymap.set("n", "<leader>E", function() Snacks.explorer({ cwd = true }) end, { desc = "Explorer (CWD)" })
+
+-- Remove old fe/fE mappings if they exist
+pcall(vim.keymap.del, "n", "<leader>fe")
+pcall(vim.keymap.del, "n", "<leader>fE")
+
