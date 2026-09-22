@@ -105,7 +105,7 @@ function M.create_window_manager(buffer_manager)
     local col = math.floor((vim.o.columns - width) / 2)
     local row = math.floor((vim.o.lines - height) / 2)
 
-    manager.win_id = vim.api.nvim_open_win(buf, true, {
+    local win_opts = {
       relative = "editor",
       width = width,
       height = height,
@@ -115,13 +115,20 @@ function M.create_window_manager(buffer_manager)
       border = opts.border or "rounded",
       title = opts.title or " Window ",
       title_pos = opts.title_pos or "center",
-    })
+    }
+    if opts.footer then
+      win_opts.footer = opts.footer
+      win_opts.footer_pos = "center"
+    end
+    manager.win_id = vim.api.nvim_open_win(buf, true, win_opts)
 
     -- Set window options
     vim.wo[manager.win_id].wrap = opts.wrap ~= false -- default true
     vim.wo[manager.win_id].linebreak = opts.linebreak ~= false -- default true
     vim.wo[manager.win_id].conceallevel = opts.conceallevel or 2
     vim.wo[manager.win_id].cursorline = opts.cursorline ~= false -- default true
+    vim.wo[manager.win_id].winblend = opts.winblend or 0
+    vim.wo[manager.win_id].signcolumn = "no"
 
     -- Setup close keymaps
     manager._setup_close_keymaps(buf, opts.extra_keymaps)
@@ -156,9 +163,16 @@ function M.create_window_manager(buffer_manager)
 
   -- Show existing window or create new one
   function manager.show(opts)
+    opts = opts or {}
     local existing_win = manager.get()
     if not existing_win then
       existing_win = manager.open(opts)
+    else
+      pcall(vim.api.nvim_win_set_config, existing_win, {
+        title = opts.title,
+        footer = opts.footer,
+        footer_pos = opts.footer and "center" or nil,
+      })
     end
     vim.api.nvim_set_current_win(existing_win)
     pcall(vim.api.nvim_win_set_cursor, existing_win, { 1, 0 })
@@ -222,8 +236,7 @@ function M.create_floating_window(lines, opts)
   local col = math.floor((vim.o.columns - width) / 2)
   local row = math.floor((vim.o.lines - height) / 2)
 
-  -- Create window
-  local win = vim.api.nvim_open_win(buf, true, {
+  local win_opts = {
     relative = "editor",
     width = width,
     height = height,
@@ -233,13 +246,20 @@ function M.create_floating_window(lines, opts)
     border = opts.border or "rounded",
     title = opts.title or " Window ",
     title_pos = opts.title_pos or "center",
-  })
+  }
+  if opts.footer then
+    win_opts.footer = opts.footer
+    win_opts.footer_pos = "center"
+  end
+  local win = vim.api.nvim_open_win(buf, true, win_opts)
 
   -- Set window options
   vim.wo[win].wrap = opts.wrap ~= false -- default true
   vim.wo[win].linebreak = opts.linebreak ~= false -- default true
   vim.wo[win].conceallevel = opts.conceallevel or 2
   vim.wo[win].cursorline = opts.cursorline ~= false -- default true
+  vim.wo[win].winblend = opts.winblend or 0
+  vim.wo[win].signcolumn = "no"
 
   -- Setup close keymaps
   local close_fn = function()

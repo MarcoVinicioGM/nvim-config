@@ -2,128 +2,326 @@ local M = {}
 local ai = require("config.ai")
 local ui = require("utils.ui-helpers")
 local lsp_ctx = require("utils.lsp-context")
+local apply = require("utils.ai-apply")
 
 -- ==================== STATE ====================
 local buf_mgr = ui.create_buffer_manager("AI-Tools")
 local win_mgr = ui.create_window_manager(buf_mgr)
-local last_model = "openai/gpt-oss-20b"
+local last_model = "flash"
+local last_context = nil -- { target, filetype, errors }
 
--- ==================== CORE LOGIC ====================
-function M.ask(model_name, intent)
-  last_model = model_name
-  local temperature = 0.7
+-- ==================== STREAMING RENDER ====================
+local function render_streaming(title_suffix, on_done)
+  local buf = buf_mgr.get()
+  buf_mgr.clear()
+  buf_mgr.set_filetype("markdown")
+  vim.bo[buf].modifiable = true
 
-  -- 1. General Question
-  if intent == "ask_general" then
-    vim.ui.input({ prompt = "Ask AI (" .. model_name .. "): " }, function(input)
-      if not input or input == "" then return end
-      M.send_request(model_name, input, "General Question", temperature)
-    end)
-    return
-  end
+  local win = win_mgr.show({ title = " AI: " .. title_suffix .. " ", footer = " streaming… " })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "…" })
 
-  -- 2. Code Context Operations
-  local code, errors = ui.get_context_data()
-  local filetype = vim.bo.filetype
-  local prompt = ""
-
-  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
-    if impl_code then
-      code = code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
-      vim.notify("🔗 Linked context added", vim.log.levels.INFO)
-    end
-
-    if intent == "ask_code" then
-      vim.ui.input({ prompt = "Ask about Code (" .. model_name .. "): " }, function(input)
-        if not input or input == "" then return end
-        local full_prompt = string.format(
-          "Question: %s\n\nFiletype: %s\nError Context: %s\n\nCode:\n%s",
-          input, filetype, errors, code
-        )
-        M.send_request(model_name, full_prompt, "Code Question", temperature)
-      end)
+  return function(delta, full_text)
+    if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-
-    -- Preset Intents
-    if intent == "test" then
-      temperature = 0.2
-      prompt = string.format("Write a Unit Test for this %s code. Use standard libs. Include edge cases.\n\nCode:\n%s", filetype, code)
-    elseif intent == "docstring" then
-      prompt = string.format("Write a %s Docstring/XML comment. Return ONLY the comment.\n\nCode:\n%s", filetype, code)
-    elseif intent == "refactor" then
-      prompt = string.format("Refactor this %s code for performance/readability. Explain changes.\n\nCode:\n%s", filetype, code)
-    else 
-      -- "explain"
-      temperature = 0.1
-      if errors ~= "" then
-        prompt = string.format(
-          "Act as a Senior Code Reviewer fixing a bug in %s.\n1. **Diagnosis**: Explain root cause.\n2. **The Fix**: Provide corrected lines.\n3. **Best Practice**: Prevention.\n\nError: %s\nCode Context:\n%s",
-          filetype, errors, code
-        )
-      else
-        prompt = string.format(
-          "Analyze this %s code as a Senior Engineer.\n1. **Architecture**: Goal summary.\n2. **Critical Mechanics**: Complex logic details.\n3. **Gotchas**: Runtime issues.\n\nCode:\n%s",
-          filetype, code
-        )
-      end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(full_text, "\n"))
+    if win and vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
     end
-
-    M.send_request(model_name, prompt, intent, temperature)
-  end)
+    vim.bo[buf].modifiable = false
+  end, function() end
 end
 
-function M.send_request(model_name, prompt, title_suffix, temperature)
-  vim.notify("Asking AI...", vim.log.levels.INFO)
-  
+-- ==================== RESULT WINDOW ====================
+local function show_result(model_name, title_suffix, text, usage)
+  local buf = buf_mgr.get()
+  vim.bo[buf].modifiable = true
+  buf_mgr.set_lines(vim.split(text, "\n"))
+  buf_mgr.set_filetype("markdown")
+  vim.bo[buf].modifiable = false
+
+  win_mgr.show({
+    title = " AI: " .. (title_suffix or "") .. " ",
+    footer = " a follow-up | r apply | q close ",
+    extra_keymaps = {
+      {
+        key = "a",
+        desc = "Ask Follow-up",
+        action = function()
+          vim.ui.input({ prompt = "Follow-up: " }, function(input)
+            if not input or input == "" then
+              return
+            end
+            M.send_request(model_name, {
+              prompt = "CONTEXT:\n" .. text .. "\n\nFOLLOW-UP:\n" .. input,
+              title = "Follow Up",
+              temperature = 0.7,
+            })
+          end)
+        end,
+      },
+      {
+        key = "r",
+        desc = "Apply first code block",
+        action = function()
+          local target = last_context and last_context.target or apply.get_target()
+          apply.offer(target, text, {})
+        end,
+      },
+    },
+  })
+end
+
+-- ==================== REQUEST ====================
+-- req = { prompt, system, model, title, temperature, target, open_buffer, filetype }
+function M.send_request(req)
+  last_model = req.model or last_model
+
+  local on_delta, on_finish = render_streaming(req.title or "Response")
+
   ai.call_ai({
-    model = model_name,
-    prompt = prompt,
-    temperature = temperature,
-    operation = title_suffix or "Unknown",
-    callback = function(data, error)
-      if error then return vim.notify("API Error: " .. error, vim.log.levels.ERROR) end
-      
-      buf_mgr.set_lines(vim.split(data.text, "\n"))
-      buf_mgr.set_filetype("markdown")
-      
-      win_mgr.show({ 
-        title = " AI: " .. (title_suffix or "") .. " ",
-        extra_keymaps = {
-          { 
-            key = "a", 
-            action = function() 
-              local lines = vim.api.nvim_buf_get_lines(buf_mgr.get(), 0, -1, false)
-              local context = table.concat(lines, "\n")
-              vim.ui.input({ prompt = "Follow-up: " }, function(input)
-                if not input or input == "" then return end
-                M.send_request(model_name, "CONTEXT:\n" .. context .. "\n\nFOLLOW-UP:\n" .. input, "Follow Up", 0.7)
-              end)
-            end, 
-            desc = "Ask Follow-up" 
-          }
-        }
-      })
+    model = req.model,
+    prompt = req.prompt,
+    system = req.system,
+    temperature = req.temperature,
+    max_tokens = req.max_tokens,
+    operation = req.title or "AI Call",
+    stream = true,
+    on_delta = on_delta,
+    callback = function(data, error, usage)
+      if error then
+        on_finish()
+        vim.bo[buf_mgr.get()].modifiable = true
+        buf_mgr.set_lines({ "**Error**: " .. error })
+        buf_mgr.set_filetype("markdown")
+        vim.bo[buf_mgr.get()].modifiable = false
+        win_mgr.show({ title = " AI Error " })
+        return
+      end
+      on_finish()
+      show_result(req.model or last_model, req.title, data.text, usage)
     end,
   })
 end
 
-function M.generate_commit_message()
-  local handle = io.popen("git diff --cached")
-  if not handle then return end
-  local diff = handle:read("*a")
-  handle:close()
-  
-  if diff == "" then return vim.notify("No staged changes!", vim.log.levels.WARN) end
-  
-  M.send_request(
-    "openai/gpt-oss-20b",
-    "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
-    "Commit Message",
-    0.1
-  )
+-- ==================== INTENTS ====================
+local INTENTS = {
+  explain = {
+    title = "Explain/Fix",
+    model = "flash",
+    temperature = 0.1,
+    open_buffer = false,
+    build = function(ctx)
+      if ctx.errors ~= "" then
+        return "Act as a Senior Code Reviewer fixing a bug in "
+          .. ctx.filetype
+          .. ".\n1. **Diagnosis**: Explain root cause.\n2. **The Fix**: Provide the corrected code in ONE code block.\n3. **Best Practice**: Prevention.\n\nError: "
+          .. ctx.errors
+          .. "\nCode Context:\n"
+          .. ctx.code
+      end
+      return "Analyze this "
+        .. ctx.filetype
+        .. " code as a Senior Engineer.\n1. **Architecture**: Goal summary.\n2. **Critical Mechanics**: Complex logic details.\n3. **Gotchas**: Runtime issues.\n\nCode:\n"
+        .. ctx.code
+    end,
+  },
+  test = {
+    title = "Unit Test",
+    model = "flash",
+    temperature = 0.2,
+    open_buffer = true,
+    build = function(ctx)
+      return "Write a Unit Test for this "
+        .. ctx.filetype
+        .. " code. Use standard libs. Include edge cases. Return ONLY the code in a single code block.\n\nCode:\n"
+        .. ctx.code
+    end,
+  },
+  docstring = {
+    title = "Docstring",
+    model = "micro",
+    temperature = 0.3,
+    open_buffer = false,
+    build = function(ctx)
+      return "Write a "
+        .. ctx.filetype
+        .. " Docstring/XML comment for the following code. Return ONLY the comment in a single code block, positioned to be inserted above the code.\n\nCode:\n"
+        .. ctx.code
+    end,
+  },
+  refactor = {
+    title = "Refactor",
+    model = "flash",
+    temperature = 0.4,
+    open_buffer = false,
+    build = function(ctx)
+      return "Refactor this "
+        .. ctx.filetype
+        .. " code for performance/readability. Return the full refactored code in ONE code block (it will be diffed against the original), then briefly explain the changes.\n\nCode:\n"
+        .. ctx.code
+    end,
+  },
+}
+
+local function gather_context(intent)
+  local code, errors = ui.get_context_data()
+  local filetype = vim.bo.filetype
+  local target = apply.get_target()
+  -- For "replace" targets, use the captured target lines as canonical context.
+  if target.kind == "replace" and intent ~= "explain" then
+    code = table.concat(target.original, "\n")
+  end
+  return {
+    code = code,
+    errors = errors,
+    filetype = filetype,
+    target = target,
+  }
 end
 
+function M.ask(model_name, intent)
+  -- General question: no buffer context, no apply flow.
+  if intent == "ask_general" then
+    vim.ui.input({ prompt = "Ask AI: " }, function(input)
+      if not input or input == "" then
+        return
+      end
+      M.send_request({ model = model_name or "flash", prompt = input, title = "Question", temperature = 0.7 })
+    end)
+    return
+  end
+
+  if intent == "ask_code" then
+    vim.ui.input({ prompt = "Ask about Code: " }, function(input)
+      if not input or input == "" then
+        return
+      end
+      local ctx = gather_context(intent)
+      last_context = ctx
+      local prompt = string.format(
+        "Question: %s\n\nFiletype: %s\nError Context: %s\n\nCode:\n%s",
+        input,
+        ctx.filetype,
+        ctx.errors,
+        ctx.code
+      )
+      M.send_request({
+        model = model_name or "flash",
+        prompt = prompt,
+        title = "Code Question",
+        temperature = 0.7,
+        target = ctx.target,
+      })
+    end)
+    return
+  end
+
+  local spec = INTENTS[intent]
+  if not spec then
+    return vim.notify("Unknown intent: " .. intent, vim.log.levels.ERROR)
+  end
+
+  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+    local ctx = gather_context(intent)
+    last_context = ctx
+    if impl_code then
+      ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
+      vim.notify("Linked context added: " .. source_lbl, vim.log.levels.INFO)
+    end
+
+    M.send_request({
+      model = spec.model,
+      prompt = spec.build(ctx),
+      title = spec.title,
+      temperature = spec.temperature,
+      target = ctx.target,
+      open_buffer = spec.open_buffer,
+      filetype = ctx.filetype,
+    })
+  end)
+end
+
+-- ==================== SMART ROUTER (System 1) ====================
+-- One keymap: type a request, a fast local classifier routes it to the right
+-- intent. Falls back to vim.ui.select when the System 1 sidecar is absent.
+function M.ask_smart()
+  vim.ui.input({ prompt = "AI (describe what you want): " }, function(input)
+    if not input or input == "" then
+      return
+    end
+    local system1 = require("utils.system1")
+
+    local route = function(label)
+      local intent = label
+      -- question-ish requests have no buffer target
+      if intent == "question" then
+        M.send_request({ model = "flash", prompt = input, title = "Question", temperature = 0.7 })
+        return
+      end
+      M.ask(nil, intent)
+    end
+
+    if system1 then
+      system1.choice(input, {
+        instructions = "What does the user want done with their code?",
+        criteria = { "explain", "test", "refactor", "docstring", "question" },
+      }, function(result)
+        if result and result.confidence and result.confidence >= 0.6 then
+          vim.notify(
+            string.format("Routed: %s (%.0f%% local)", result.label, result.confidence * 100),
+            vim.log.levels.INFO
+          )
+          route(result.label)
+        else
+          vim.ui.select(
+            { "explain", "test", "refactor", "docstring", "question" },
+            { prompt = "Pick intent" },
+            function(choice)
+              if choice then
+                route(choice)
+              end
+            end
+          )
+        end
+      end)
+    else
+      vim.ui.select(
+        { "explain", "test", "refactor", "docstring", "question" },
+        { prompt = "Pick intent" },
+        function(choice)
+          if choice then
+            route(choice)
+          end
+        end
+      )
+    end
+  end)
+end
+
+-- ==================== GIT ====================
+function M.generate_commit_message()
+  local handle = io.popen("git diff --cached")
+  if not handle then
+    return
+  end
+  local diff = handle:read("*a")
+  handle:close()
+
+  if diff == "" then
+    return vim.notify("No staged changes!", vim.log.levels.WARN)
+  end
+
+  M.send_request({
+    model = "micro",
+    prompt = "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
+    title = "Commit Message",
+    temperature = 0.1,
+  })
+end
+
+-- ==================== MISC ====================
 function M.toggle_window()
   win_mgr.toggle({ title = " AI Output " })
 end
