@@ -19,9 +19,10 @@ return {
       })
     end,
     keys = {
-      { "<leader>ta", "<cmd>TodoCapture<cr>", desc = "TODO: Quick Capture" },
-      { "<leader>ts", "<cmd>TodoSearch<cr>", desc = "TODO: Search Codebase" },
-      { "<leader>to", "<cmd>TodoOpen<cr>", desc = "TODO: Open TODO.md" },
+      -- Grouped under <leader>o (Tasks) with Overseer — <leader>t is Tests.
+      { "<leader>oa", "<cmd>TodoCapture<cr>", desc = "TODO: Quick Capture" },
+      { "<leader>os", "<cmd>TodoSearch<cr>", desc = "TODO: Search Codebase" },
+      { "<leader>oo", "<cmd>TodoOpen<cr>", desc = "TODO: Open TODO.md" },
     },
   },
 }

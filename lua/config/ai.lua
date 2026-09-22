@@ -10,7 +10,9 @@ local M = {}
 -- ============================================================================
 -- SECRETS
 -- Loaded from <config>/secrets.env (gitignored) so GUI-launched nvim works.
--- Format: KEY=value lines. Environment variables take precedence.
+-- Accepts KEY=value, KEY="value", and export KEY=value lines.
+-- Real environment variables (.zshrc) take precedence over the file, so the
+-- shell and this file can both set the key without fighting each other.
 -- ============================================================================
 
 local function load_secrets()
@@ -19,9 +21,15 @@ local function load_secrets()
     return
   end
   for _, line in ipairs(vim.fn.readfile(path)) do
-    local key, value = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
-    if key and value and value ~= "" and vim.env[key] == nil then
-      vim.env[key] = value
+    local key, value = line:match("^%s*export%s+([%w_]+)%s*=%s*(.-)%s*$")
+    if not key then
+      key, value = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+    end
+    if key and value then
+      value = value:gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1")
+      if value ~= "" and vim.env[key] == nil then
+        vim.env[key] = value
+      end
     end
   end
 end
@@ -161,11 +169,21 @@ local function call_openrouter_stream(opts, model)
       ["Content-Type"] = "application/json",
     },
     timeout = M.timeout,
-    stream = function(_, chunk)
-      if finished or not chunk or chunk == "" then
+    -- plenary.curl wires opts.stream straight into plenary Job's on_stdout:
+    -- the callback fires on the libuv thread with (job_id, lines_table,
+    -- event). Because vim.fn.* APIs are not callable from that thread, the
+    -- whole handler is schedule_wrap'd onto the main loop. Chunks arrive as
+    -- an array of partial-line strings; we join them and feed the SSE line
+    -- parser, which keeps unterminated remainders in the buffer.
+    stream = vim.schedule_wrap(function(_, lines)
+      if finished or not lines then
         return
       end
-      sse_buffer = sse_buffer .. chunk
+      -- plenary Job delivers stdout as raw pieces: one SSE line per call
+      -- (possibly with an empty piece between flushes), WITHOUT the trailing
+      -- newline. So each piece is appended as its own line for the parser.
+      local chunk = type(lines) == "table" and table.concat(lines, "\n") or lines
+      sse_buffer = sse_buffer .. chunk .. "\n"
       while true do
         local nl = sse_buffer:find("\n")
         if not nl then
@@ -193,18 +211,14 @@ local function call_openrouter_stream(opts, model)
             if delta and delta ~= "" then
               table.insert(chunks, delta)
               if on_delta then
-                vim.schedule(function()
-                  if not finished then
-                    on_delta(delta, table.concat(chunks))
-                  end
-                end)
+                on_delta(delta, table.concat(chunks))
               end
             end
           end
         end
         ::continue::
       end
-    end,
+    end),
     callback = vim.schedule_wrap(function(response)
       if finished then
         return

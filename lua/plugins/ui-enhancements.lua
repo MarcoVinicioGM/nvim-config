@@ -11,7 +11,7 @@ return {
     keys = { { "<leader>-", "<CMD>Oil<CR>", desc = "Open Oil" } },
   },
 
-  -- 2. Harpoon (Navigation)
+  -- 2. Harpoon (Navigation) — grouped under <leader>h
   {
     "ThePrimeagen/harpoon",
     branch = "harpoon2",
@@ -19,14 +19,26 @@ return {
     config = function()
       local harpoon = require("harpoon")
       harpoon:setup()
-      local toggle_quick_menu = function() harpoon.ui:toggle_quick_menu(harpoon:list()) end
+      local toggle_quick_menu = function()
+        harpoon.ui:toggle_quick_menu(harpoon:list())
+      end
 
-      vim.keymap.set("n", "<leader>H", toggle_quick_menu, { desc = "Harpoon Menu" })
-      vim.keymap.set("n", "<leader>ha", function() harpoon:list():add() end, { desc = "Harpoon Add File" })
-      vim.keymap.set("n", "<leader>1", function() harpoon:list():select(1) end, { desc = "Harpoon File 1" })
-      vim.keymap.set("n", "<leader>2", function() harpoon:list():select(2) end, { desc = "Harpoon File 2" })
-      vim.keymap.set("n", "<leader>3", function() harpoon:list():select(3) end, { desc = "Harpoon File 3" })
-      vim.keymap.set("n", "<leader>4", function() harpoon:list():select(4) end, { desc = "Harpoon File 4" })
+      vim.keymap.set("n", "<leader>hh", toggle_quick_menu, { desc = "Harpoon Menu" })
+      vim.keymap.set("n", "<leader>ha", function()
+        harpoon:list():add()
+      end, { desc = "Harpoon Add File" })
+      vim.keymap.set("n", "<leader>h1", function()
+        harpoon:list():select(1)
+      end, { desc = "Harpoon File 1" })
+      vim.keymap.set("n", "<leader>h2", function()
+        harpoon:list():select(2)
+      end, { desc = "Harpoon File 2" })
+      vim.keymap.set("n", "<leader>h3", function()
+        harpoon:list():select(3)
+      end, { desc = "Harpoon File 3" })
+      vim.keymap.set("n", "<leader>h4", function()
+        harpoon:list():select(4)
+      end, { desc = "Harpoon File 4" })
     end,
   },
 
@@ -74,6 +86,8 @@ return {
       hi_parameter = "LspSignatureActiveParameter",
       handler_opts = { border = "rounded" },
     },
-    config = function(_, opts) require("lsp_signature").setup(opts) end,
+    config = function(_, opts)
+      require("lsp_signature").setup(opts)
+    end,
   },
 }
