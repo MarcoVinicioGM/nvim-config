@@ -43,9 +43,14 @@ load_secrets()
 M.openrouter_key = os.getenv("OPENROUTER_API_KEY")
 
 -- Model presets. Change slugs here to swap ALL AI calls.
+-- Speed note: GLM 5.3-flash has MANDATORY reasoning — it burns seconds and
+-- tokens thinking before the first content token, so it is the "deep" tier,
+-- not the default. The fast tiers are non-reasoning models that start
+-- streaming instantly.
 M.models = {
   micro = "openai/gpt-oss-20b", -- cheapest: commit msgs, docstrings ($0.03/$0.13 per M)
-  flash = "z-ai/glm-5.3-flash", -- fast default: explain, ask, refactor, tests ($0.15/$0.50 per M)
+  flash = "qwen/qwen3-coder-30b-a3b-instruct", -- instant, code-tuned ($0.07/$0.28 per M)
+  deep = "z-ai/glm-5.3-flash", -- reasoning: explain/fix quality ($0.15/$0.50 per M)
 }
 M.default_model = "flash"
 
@@ -75,6 +80,9 @@ end
 -- ============================================================================
 
 local function tracked_callback(opts, model, data, error, usage)
+  -- The request is over (success or failure): clear the waiting spinner.
+  require("utils.ai-spinner").stop()
+
   local callback = opts.callback
   if error then
     if callback then
@@ -133,6 +141,7 @@ end
 local function call_openrouter_stream(opts, model)
   local curl = require("plenary.curl")
   local chunks = {}
+  local reasoning_chunks = {}
   local sse_buffer = ""
   local usage = nil
   local finished = false
@@ -207,11 +216,20 @@ local function call_openrouter_stream(opts, model)
               usage = data.usage
             end
             local choice = data.choices and data.choices[1]
-            local delta = choice and choice.delta and choice.delta.content
-            if delta and delta ~= "" then
-              table.insert(chunks, delta)
+            local delta = choice and choice.delta or {}
+            -- Reasoning models emit delta.reasoning before delta.content;
+            -- surface it so the caller can show "thinking…" progress.
+            local reasoning = delta.reasoning
+            if reasoning and reasoning ~= "" then
+              table.insert(reasoning_chunks, reasoning)
+              if opts.on_reasoning then
+                opts.on_reasoning(table.concat(reasoning_chunks))
+              end
+            end
+            if delta.content and delta.content ~= "" then
+              table.insert(chunks, delta.content)
               if on_delta then
-                on_delta(delta, table.concat(chunks))
+                on_delta(delta.content, table.concat(chunks))
               end
             end
           end
@@ -356,6 +374,9 @@ function M.call_ai(opts)
   end
 
   local model = M.resolve_model(opts.model)
+
+  -- Show the "waiting for AI" spinner on the statusline until completion.
+  require("utils.ai-spinner").start()
 
   if opts.stream ~= false then
     call_openrouter_stream(opts, model)

@@ -11,6 +11,9 @@ local last_model = "flash"
 local last_context = nil -- { target, filetype, errors }
 
 -- ==================== STREAMING RENDER ====================
+-- Reasoning models (the "deep" tier) emit thinking tokens before the answer.
+-- They render as a dim blockquote so the wait is visible progress, and get
+-- replaced by the answer the moment content starts arriving.
 local function render_streaming(title_suffix, on_done)
   local buf = buf_mgr.get()
   buf_mgr.clear()
@@ -19,18 +22,33 @@ local function render_streaming(title_suffix, on_done)
 
   local win = win_mgr.show({ title = " AI: " .. title_suffix .. " ", footer = " streaming… " })
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "…" })
+  local content_started = false
 
-  return function(delta, full_text)
+  local function write(lines)
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
     vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(full_text, "\n"))
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     if win and vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
     end
     vim.bo[buf].modifiable = false
-  end, function() end
+  end
+
+  return function(delta, full_text)
+    content_started = true
+    write(vim.split(full_text, "\n"))
+  end, function() end, function(reasoning_full)
+    if content_started then
+      return
+    end
+    local lines = { "> 💭 thinking…" }
+    for _, l in ipairs(vim.split(reasoning_full, "\n")) do
+      table.insert(lines, "> " .. l)
+    end
+    write(lines)
+  end
 end
 
 -- ==================== RESULT WINDOW ====================
@@ -78,7 +96,7 @@ end
 function M.send_request(req)
   last_model = req.model or last_model
 
-  local on_delta, on_finish = render_streaming(req.title or "Response")
+  local on_delta, on_finish, on_reasoning = render_streaming(req.title or "Response")
 
   ai.call_ai({
     model = req.model,
@@ -89,6 +107,7 @@ function M.send_request(req)
     operation = req.title or "AI Call",
     stream = true,
     on_delta = on_delta,
+    on_reasoning = on_reasoning,
     callback = function(data, error, usage)
       if error then
         on_finish()
@@ -109,9 +128,11 @@ end
 local INTENTS = {
   explain = {
     title = "Explain/Fix",
-    model = "flash",
+    model = "deep", -- reasoning tier: quality matters more than latency here
     temperature = 0.1,
     open_buffer = false,
+    -- Reasoning models burn tokens thinking; give them room.
+    max_tokens = 8192,
     build = function(ctx)
       if ctx.errors ~= "" then
         return "Act as a Senior Code Reviewer fixing a bug in "
