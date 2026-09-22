@@ -6,7 +6,7 @@ return {
     dependencies = { "nvim-lua/plenary.nvim" },
     keys = {
       {
-        "<leader>ax",
+        "<leader>aw",
         function()
           require("ai-tools").explain_here()
         end,
@@ -14,15 +14,7 @@ return {
         desc = "AI: What is this? (instant)",
       },
       {
-        "<leader>aa",
-        function()
-          require("ai-tools").ask_smart()
-        end,
-        mode = { "n", "v" },
-        desc = "AI: Smart Ask (routes intent)",
-      },
-      {
-        "<leader>A",
+        "<leader>ae",
         function()
           require("ai-tools").ask("flash", "explain")
         end,
@@ -30,23 +22,23 @@ return {
         desc = "AI: Explain/Fix",
       },
       {
+        "<leader>aa",
+        function()
+          require("ai-tools").ask_smart()
+        end,
+        mode = { "n", "v" },
+        desc = "AI: Ask (routes intent)",
+      },
+      {
         "<leader>aq",
         function()
           require("ai-tools").ask("flash", "ask_code")
         end,
         mode = { "n", "v" },
-        desc = "AI: Ask Code",
+        desc = "AI: Ask about Code",
       },
       {
-        "<leader>aQ",
-        function()
-          require("ai-tools").ask("flash", "ask_general")
-        end,
-        mode = { "n", "v" },
-        desc = "AI: Ask (General)",
-      },
-      {
-        "<leader>ag",
+        "<leader>ar",
         function()
           require("ai-tools").ask("flash", "refactor")
         end,
@@ -74,7 +66,7 @@ return {
         function()
           require("ai-tools").generate_commit_message()
         end,
-        desc = "AI: Git Commit Msg",
+        desc = "AI: Commit Message",
       },
       {
         "<leader>ao",
@@ -82,21 +74,21 @@ return {
           require("ai-tools").toggle_window()
         end,
         mode = { "n", "v" },
-        desc = "AI: Reopen Window",
+        desc = "AI: reOpen Window",
       },
       {
-        "<leader>aS",
+        "<leader>as",
         function()
           require("config.ai").show_stats()
         end,
         desc = "AI: Stats",
       },
       {
-        "<leader>aL",
+        "<leader>al",
         function()
           require("config.ai").view_log()
         end,
-        desc = "AI: Usage Log",
+        desc = "AI: usage Log",
       },
     },
   },

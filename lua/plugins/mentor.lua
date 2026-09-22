@@ -10,14 +10,14 @@ return {
         function()
           require("mentor-rag").index_textbooks()
         end,
-        desc = "Mentor: Index",
+        desc = "Mentor: build Index",
       },
       {
         "<leader>mq",
         function()
           require("mentor-rag").ask_question()
         end,
-        desc = "Mentor: Ask",
+        desc = "Mentor: ask Question",
       },
       {
         "<leader>mr",
@@ -25,35 +25,35 @@ return {
           require("mentor-rag").review_buffer()
         end,
         mode = { "n", "v" },
-        desc = "Mentor: Review Buffer",
+        desc = "Mentor: Review buffer",
       },
       {
         "<leader>me",
         function()
           require("mentor-rag").explain_diagnostics()
         end,
-        desc = "Mentor: Explain Diagnostics",
+        desc = "Mentor: Explain diagnostics",
       },
       {
         "<leader>mi",
         function()
           require("mentor-rag").index_info()
         end,
-        desc = "Mentor: Index Info",
+        desc = "Mentor: index info",
       },
       {
         "<leader>mo",
         function()
           require("mentor-rag").toggle_window()
         end,
-        desc = "Mentor: Reopen Window",
+        desc = "Mentor: reOpen window",
       },
       {
         "<leader>mR",
         function()
           require("mentor-rag").show_retrieved()
         end,
-        desc = "Mentor: Show Retrieved Chunks",
+        desc = "Mentor: Retrieved chunks",
       },
     },
   },
