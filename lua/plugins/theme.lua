@@ -13,8 +13,11 @@ return {
         floats = "opaque",
       },
       on_highlights = function(highlights, colors)
-        -- Readability nudges: crisper comments and brighter diff/float borders.
-        highlights.Comment = { fg = colors.comment, italic = false }
+        -- Readability: comments in the old palette are very dim. Brighten them
+        -- toward GitHub-dark gray (good contrast on the night background).
+        local comment_fg = "#8b949e"
+        highlights.Comment = { fg = comment_fg, italic = false }
+        highlights["@comment"] = { fg = comment_fg, italic = false }
         highlights.FloatBorder = { fg = colors.blue5, bg = colors.bg_dark }
       end,
     },
