@@ -6,6 +6,14 @@ return {
     dependencies = { "nvim-lua/plenary.nvim" },
     keys = {
       {
+        "<leader>ax",
+        function()
+          require("ai-tools").explain_here()
+        end,
+        mode = { "n", "v" },
+        desc = "AI: What is this? (instant)",
+      },
+      {
         "<leader>aa",
         function()
           require("ai-tools").ask_smart()

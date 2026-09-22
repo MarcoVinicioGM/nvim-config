@@ -243,6 +243,36 @@ function M.ask(model_name, intent)
   end)
 end
 
+-- ==================== INSTANT CONTEXT (/ zero-input) ====================
+-- <leader>ax: no typing. The model reads your cursor context (function,
+-- diagnostics, linked implementation) and tells you what you're working on.
+function M.explain_here()
+  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+    local ctx = gather_context("explain")
+    last_context = ctx
+    if impl_code then
+      ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
+    end
+
+    local prompt
+    if ctx.errors ~= "" then
+      prompt = "I'm stopped on this code with an error. What am I looking at, why is it failing, and what's the likely fix?\n\nFiletype: "
+        .. ctx.filetype
+        .. "\nError: "
+        .. ctx.errors
+        .. "\n\nCode:\n"
+        .. ctx.code
+    else
+      prompt = "What am I working on here? Explain what this code does, how it fits the surrounding file, and anything I should be careful about. Be brief and concrete.\n\nFiletype: "
+        .. ctx.filetype
+        .. "\n\nCode:\n"
+        .. ctx.code
+    end
+
+    M.send_request({ model = "flash", prompt = prompt, title = "Here", temperature = 0.1, target = ctx.target })
+  end)
+end
+
 -- ==================== SMART ROUTER (System 1) ====================
 -- One keymap: type a request, a fast local classifier routes it to the right
 -- intent. Falls back to vim.ui.select when the System 1 sidecar is absent.
