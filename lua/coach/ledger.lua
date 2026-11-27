@@ -240,6 +240,11 @@ function M.record(fields, cb)
     end
   end
 
+  local bridge = package.loaded["coach.bridge"]
+  if type(bridge) == "table" and bridge.notify_event_recorded then
+    pcall(bridge.notify_event_recorded)
+  end
+
   return rec
 end
 

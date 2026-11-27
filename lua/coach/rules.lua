@@ -401,12 +401,129 @@ function M.by_roslyn_code(code)
   return BY_ROSLYN[tostring(code)]
 end
 
+local snapshot_cache = {
+  loaded = false,
+  mtime = nil,
+  tags = nil,
+  rule_ids = nil,
+}
+
+local function snapshot_path()
+  local ok_b, bridge = pcall(function()
+    return package.loaded["coach.bridge"]
+  end)
+  if ok_b and type(bridge) == "table" and bridge.get_snapshot_path then
+    return bridge.get_snapshot_path()
+  end
+  local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("data")) or "."
+  if vim and vim.fs and vim.fs.joinpath then
+    return vim.fs.joinpath(base, "coach", "tutor-snapshot.json")
+  end
+  return base .. "/coach/tutor-snapshot.json"
+end
+
+function M.reload_snapshot()
+  snapshot_cache.loaded = false
+  snapshot_cache.mtime = nil
+  snapshot_cache.tags = nil
+  snapshot_cache.rule_ids = nil
+end
+
+local function load_snapshot_blind_spots()
+  local path = snapshot_path()
+  local uv = vim and vim.uv
+  local mtime = nil
+  if uv and uv.fs_stat then
+    local st = uv.fs_stat(path)
+    if not st then
+      snapshot_cache.loaded = true
+      snapshot_cache.mtime = nil
+      snapshot_cache.tags = nil
+      snapshot_cache.rule_ids = nil
+      return nil, nil
+    end
+    mtime = st.mtime and st.mtime.sec or st.size
+    if snapshot_cache.loaded and snapshot_cache.mtime == mtime then
+      return snapshot_cache.tags, snapshot_cache.rule_ids
+    end
+  end
+
+  local f = io.open(path, "r")
+  if not f then
+    snapshot_cache.loaded = true
+    snapshot_cache.tags = nil
+    snapshot_cache.rule_ids = nil
+    return nil, nil
+  end
+  local content = f:read("*a")
+  f:close()
+
+  local ok_dec, data = pcall(function()
+    if vim and vim.json and vim.json.decode then
+      return vim.json.decode(content)
+    end
+    return vim.fn.json_decode(content)
+  end)
+  if not ok_dec or type(data) ~= "table" then
+    snapshot_cache.loaded = true
+    snapshot_cache.mtime = mtime
+    snapshot_cache.tags = nil
+    snapshot_cache.rule_ids = nil
+    return nil, nil
+  end
+
+  local tags = {}
+  local rids = {}
+  if type(data.blind_spots) == "table" then
+    for _, bs in ipairs(data.blind_spots) do
+      if type(bs) == "table" then
+        if type(bs.id) == "string" and bs.id ~= "" then
+          tags[bs.id] = true
+        end
+        if type(bs.rule_ids) == "table" then
+          for _, rid in ipairs(bs.rule_ids) do
+            if type(rid) == "string" and rid ~= "" then
+              rids[rid] = true
+            end
+          end
+        end
+      end
+    end
+  end
+  if type(data.ide_focus_rules) == "table" then
+    for _, rid in ipairs(data.ide_focus_rules) do
+      if type(rid) == "string" and rid ~= "" then
+        rids[rid] = true
+      end
+    end
+  end
+
+  snapshot_cache.loaded = true
+  snapshot_cache.mtime = mtime
+  snapshot_cache.tags = next(tags) ~= nil and tags or nil
+  snapshot_cache.rule_ids = next(rids) ~= nil and rids or nil
+  return snapshot_cache.tags, snapshot_cache.rule_ids
+end
+
 function M.has_blind_spot(rule, active_tags)
-  if not rule or not rule.blind_spot_tags or #rule.blind_spot_tags == 0 then
+  if not rule then
     return false
   end
-  local lookup = active_tags or M.DEFAULT_BLIND_SPOTS
-  for _, tag in ipairs(rule.blind_spot_tags) do
+  if active_tags then
+    for _, tag in ipairs(rule.blind_spot_tags or {}) do
+      if active_tags[tag] then
+        return true
+      end
+    end
+    return false
+  end
+
+  local snap_tags, snap_rules = load_snapshot_blind_spots()
+  if snap_rules and rule.id and snap_rules[rule.id] then
+    return true
+  end
+  local lookup = snap_tags or M.DEFAULT_BLIND_SPOTS
+  for _, tag in ipairs(rule.blind_spot_tags or {}) do
     if lookup[tag] then
       return true
     end
