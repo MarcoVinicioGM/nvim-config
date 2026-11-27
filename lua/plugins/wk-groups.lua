@@ -6,7 +6,7 @@ return {
     opts = {
       spec = {
         { "<leader>a", group = "AI" },
-        { "<leader>m", group = "Mentor" },
+        { "<leader>m", group = "Mentor / Coach" },
         { "<leader>c", group = "C#" },
         { "<leader>h", group = "Harpoon" },
         { "<leader>v", group = "View/Buffer" },
