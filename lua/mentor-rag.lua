@@ -6,8 +6,8 @@ local buf_mgr = ui.create_buffer_manager("Mentor")
 local win_mgr = ui.create_window_manager(buf_mgr)
 
 local config = {
-  textbook_dir = vim.fn.stdpath("config") .. "/mentor-textbooks",
-  index_path = vim.fn.stdpath("data") .. "/mentor-rag-index.json",
+  textbook_dir = vim.fs.joinpath(vim.fn.stdpath("config"), "mentor-textbooks"),
+  index_path = vim.fs.joinpath(vim.fn.stdpath("data"), "mentor-rag-index.json"),
   chunk_chars = 3200, -- ~800 tokens
   overlap_chars = 400,
   top_k = 3,
@@ -192,19 +192,22 @@ local function retrieve(query, callback)
 
   local candidates = tfidf_top(query, idx, config.candidates)
 
-  -- Rerank candidates with the System 1 sidecar when available (8ms/query).
+  -- Rerank candidates with the System 1 sidecar when available.
   local system1_ok, system1 = pcall(require, "utils.system1")
   if system1_ok and #candidates > 1 then
     local scored, done_count = {}, 0
     local finish = function()
       table.sort(candidates, function(a, b)
-        return (scored[b.text] or a.score) > (scored[a.text] or b.score)
+        local sa = scored[a.text] or a.score
+        local sb = scored[b.text] or b.score
+        return sa > sb
       end)
       callback(vim.list_slice(candidates, 1, math.min(config.top_k, #candidates)))
     end
     for _, c in ipairs(candidates) do
+      local payload = string.format("Query:\n%s\n\nPassage:\n%s", query, c.text:sub(1, 900))
       system1.predict(
-        c.text:sub(1, 900),
+        payload,
         {
           relevance = {
             type = "score",
@@ -214,8 +217,15 @@ local function retrieve(query, callback)
         },
         function(result)
           done_count = done_count + 1
-          if result and result.answers and result.answers.relevance then
-            scored[c.text] = tonumber(result.answers.relevance) or c.score
+          if result and result.answers and result.answers.relevance ~= nil then
+            local rel = result.answers.relevance
+            local num = tonumber(rel)
+            if not num and type(rel) == "table" then
+              num = tonumber(rel["directly answers it"]) or tonumber(rel.score)
+            end
+            if num then
+              scored[c.text] = num
+            end
           end
           if done_count == #candidates then
             finish()
@@ -229,6 +239,15 @@ local function retrieve(query, callback)
 end
 
 -- ==================== LLM ====================
+local function write_mentor_lines(lines, title, footer)
+  local buf = buf_mgr.get()
+  vim.bo[buf].modifiable = true
+  buf_mgr.set_lines(lines)
+  buf_mgr.set_filetype("markdown")
+  vim.bo[buf].modifiable = false
+  win_mgr.show({ title = title, footer = footer })
+end
+
 local function query_llm(prompt, retrieved_chunks, title)
   local context = ""
   for _, c in ipairs(retrieved_chunks) do
@@ -242,14 +261,13 @@ local function query_llm(prompt, retrieved_chunks, title)
     model = config.model,
     prompt = full_prompt,
     temperature = 0.1,
+    stream = false,
     operation = title,
     callback = function(data, err)
       if err then
         return vim.notify("API Error: " .. err, vim.log.levels.ERROR)
       end
-      buf_mgr.set_lines(vim.split(data.text, "\n"))
-      buf_mgr.set_filetype("markdown")
-      win_mgr.show({ title = title, footer = " q close " })
+      write_mentor_lines(vim.split(data.text, "\n"), title, " q close ")
     end,
   })
 end
@@ -288,30 +306,58 @@ function M.explain_diagnostics()
   -- System 1 triage when available: which diagnostics are real bugs vs noise.
   local system1_ok, system1 = pcall(require, "utils.system1")
   if system1_ok then
-    system1.predict(
-      table.concat(listed, "\n"),
-      {
-        triage = {
-          type = "choice",
-          instructions = "Which diagnostic should a senior engineer look at first?",
-          criteria = vim.tbl_map(function(d)
-            return tostring(d.lnum + 1)
-          end, diags),
-        },
-      },
-      function(result)
-        if result and result.label and result.confidence and result.confidence >= 0.6 then
-          vim.notify(
-            string.format(
-              "Triage: look at line %s first (%.0f%% local confidence)",
-              result.label,
-              result.confidence * 100
-            ),
-            vim.log.levels.INFO
-          )
-        end
+    local criteria, seen_lines = {}, {}
+    for _, d in ipairs(diags) do
+      local ln = tostring(d.lnum + 1)
+      if not seen_lines[ln] then
+        seen_lines[ln] = true
+        table.insert(criteria, ln)
       end
-    )
+    end
+    if #criteria > 0 then
+      system1.predict(
+        table.concat(listed, "\n"),
+        {
+          triage = {
+            type = "choice",
+            instructions = "Which diagnostic should a senior engineer look at first?",
+            criteria = criteria,
+          },
+        },
+        function(result)
+          local answer = result and result.answers and result.answers.triage
+          if not answer then
+            return
+          end
+          local parsed = system1.extract_choice and system1.extract_choice(answer) or nil
+          if not parsed then
+            if type(answer) == "table" then
+              local label, conf = nil, 0
+              for k, v in pairs(answer) do
+                if type(v) == "number" and v > conf then
+                  label, conf = k, v
+                end
+              end
+              if label then
+                parsed = { label = label, confidence = conf }
+              end
+            elseif type(answer) == "string" then
+              parsed = { label = answer, confidence = 1.0 }
+            end
+          end
+          if parsed and parsed.label and parsed.confidence and parsed.confidence >= 0.6 then
+            vim.notify(
+              string.format(
+                "Triage: look at line %s first (%.0f%% local confidence)",
+                parsed.label,
+                parsed.confidence * 100
+              ),
+              vim.log.levels.INFO
+            )
+          end
+        end
+      )
+    end
   end
 
   local txt = table.concat(listed, "\n")
@@ -337,9 +383,7 @@ function M.show_retrieved()
     vim.list_extend(lines, vim.split(c.text, "\n"))
     table.insert(lines, "---")
   end
-  buf_mgr.set_lines(lines)
-  buf_mgr.set_filetype("markdown")
-  win_mgr.show({ title = " Retrieved Chunks " })
+  write_mentor_lines(lines, " Retrieved Chunks ", " q close ")
 end
 
 function M.toggle_window()

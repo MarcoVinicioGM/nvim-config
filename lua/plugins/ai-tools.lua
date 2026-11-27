@@ -16,7 +16,7 @@ return {
       {
         "<leader>ae",
         function()
-          require("ai-tools").ask("flash", "explain")
+          require("ai-tools").ask("explain")
         end,
         mode = { "n", "v" },
         desc = "AI: Explain/Fix",
@@ -32,7 +32,7 @@ return {
       {
         "<leader>aq",
         function()
-          require("ai-tools").ask("flash", "ask_code")
+          require("ai-tools").ask("ask_code")
         end,
         mode = { "n", "v" },
         desc = "AI: Ask about Code",
@@ -40,7 +40,7 @@ return {
       {
         "<leader>ar",
         function()
-          require("ai-tools").ask("flash", "refactor")
+          require("ai-tools").ask("refactor")
         end,
         mode = { "n", "v" },
         desc = "AI: Refactor (diff apply)",
@@ -48,7 +48,7 @@ return {
       {
         "<leader>at",
         function()
-          require("ai-tools").ask("flash", "test")
+          require("ai-tools").ask("test")
         end,
         mode = { "n", "v" },
         desc = "AI: Unit Test",
@@ -56,7 +56,7 @@ return {
       {
         "<leader>ad",
         function()
-          require("ai-tools").ask("micro", "docstring")
+          require("ai-tools").ask("docstring")
         end,
         mode = { "n", "v" },
         desc = "AI: Docstring (insert)",

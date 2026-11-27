@@ -69,6 +69,7 @@ function M.create_window_manager(buffer_manager)
   local manager = {
     win_id = nil,
     buf_mgr = buffer_manager,
+    _extra_keys = {},
   }
 
   -- Get valid window if it exists
@@ -136,27 +137,34 @@ function M.create_window_manager(buffer_manager)
     return manager.win_id
   end
 
-  -- Setup standard close keymaps
+  -- Setup standard close keymaps (and re-bind extra_keymaps cleanly)
   function manager._setup_close_keymaps(buf, extra_keymaps)
     local close_fn = function()
-      if manager.win_id and vim.api.nvim_win_is_valid(manager.win_id) then
-        vim.api.nvim_win_close(manager.win_id, true)
-        manager.win_id = nil
-      end
+      manager.close()
     end
 
     vim.keymap.set("n", "q", close_fn, { buffer = buf, silent = true, nowait = true })
     vim.keymap.set("n", "<Esc>", close_fn, { buffer = buf, silent = true, nowait = true })
 
+    -- Remove previously registered extra keymaps so stale bindings do not linger
+    if manager._extra_keys then
+      for _, prev in ipairs(manager._extra_keys) do
+        pcall(vim.keymap.del, prev.mode, prev.key, { buffer = buf })
+      end
+    end
+    manager._extra_keys = {}
+
     -- Add any extra keymaps
     if extra_keymaps then
       for _, mapping in ipairs(extra_keymaps) do
+        local mode = mapping.mode or "n"
         vim.keymap.set(
-          mapping.mode or "n",
+          mode,
           mapping.key,
           mapping.action,
           { buffer = buf, silent = true, nowait = true, desc = mapping.desc }
         )
+        table.insert(manager._extra_keys, { mode = mode, key = mapping.key })
       end
     end
   end
@@ -168,22 +176,29 @@ function M.create_window_manager(buffer_manager)
     if not existing_win then
       existing_win = manager.open(opts)
     else
-      pcall(vim.api.nvim_win_set_config, existing_win, {
-        title = opts.title,
-        footer = opts.footer,
-        footer_pos = opts.footer and "center" or nil,
-      })
+      local win_cfg = {}
+      if opts.title ~= nil then
+        win_cfg.title = opts.title
+      end
+      if opts.footer ~= nil then
+        win_cfg.footer = opts.footer
+        win_cfg.footer_pos = "center"
+      end
+      if not vim.tbl_isempty(win_cfg) then
+        pcall(vim.api.nvim_win_set_config, existing_win, win_cfg)
+      end
+      manager._setup_close_keymaps(manager.buf_mgr.get(), opts.extra_keymaps)
     end
     vim.api.nvim_set_current_win(existing_win)
     pcall(vim.api.nvim_win_set_cursor, existing_win, { 1, 0 })
     return existing_win
   end
 
-  -- Toggle window visibility
+  -- Toggle window visibility (close when open, open when closed)
   function manager.toggle(opts)
     local existing_win = manager.get()
     if existing_win then
-      vim.api.nvim_set_current_win(existing_win)
+      manager.close()
     else
       manager.open(opts)
     end
@@ -191,10 +206,11 @@ function M.create_window_manager(buffer_manager)
 
   -- Close window
   function manager.close()
-    if manager.win_id and vim.api.nvim_win_is_valid(manager.win_id) then
-      vim.api.nvim_win_close(manager.win_id, true)
-      manager.win_id = nil
+    local win = manager.get()
+    if win and vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
     end
+    manager.win_id = nil
   end
 
   return manager
@@ -329,13 +345,28 @@ function M.get_context_data()
   local code_content = ""
   local error_list = {}
 
-  if mode == "v" or mode == "V" then
+  if mode == "v" or mode == "V" or mode == "\22" then
     local _, srow, scol = unpack(vim.fn.getpos("v"))
     local _, erow, ecol = unpack(vim.fn.getpos("."))
-    local start_line = math.min(srow, erow)
-    local end_line = math.max(srow, erow)
-    local lines = (mode == "V") and vim.api.nvim_buf_get_lines(0, start_line - 1, end_line, true)
-      or vim.api.nvim_buf_get_text(0, srow - 1, scol - 1, erow - 1, ecol, {})
+    -- Normalize reversed visual selections so start <= end
+    if srow > erow or (srow == erow and scol > ecol) then
+      srow, erow = erow, srow
+      scol, ecol = ecol, scol
+    end
+    local start_line = srow
+    local end_line = erow
+    local lines
+    if mode == "V" or mode == "\22" then
+      lines = vim.api.nvim_buf_get_lines(0, start_line - 1, end_line, false)
+    else
+      local end_text = vim.api.nvim_buf_get_lines(0, end_line - 1, end_line, false)[1] or ""
+      local safe_scol = math.max(0, scol - 1)
+      local safe_ecol = math.min(math.max(0, ecol), #end_text)
+      if start_line == end_line and safe_ecol < safe_scol then
+        safe_ecol = safe_scol
+      end
+      lines = vim.api.nvim_buf_get_text(0, start_line - 1, safe_scol, end_line - 1, safe_ecol, {})
+    end
     code_content = table.concat(lines, "\n")
     -- Get errors from ALL selected lines
     for i = start_line - 1, end_line - 1 do

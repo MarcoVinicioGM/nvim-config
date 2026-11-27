@@ -16,7 +16,7 @@ local M = {}
 -- ============================================================================
 
 local function load_secrets()
-  local path = vim.fn.stdpath("config") .. "/secrets.env"
+  local path = vim.fs.joinpath(vim.fn.stdpath("config"), "secrets.env")
   if vim.fn.filereadable(path) == 0 then
     return
   end
@@ -59,9 +59,8 @@ M.max_tokens = 4096
 M.temperature = 0.7
 M.timeout = 60000 -- milliseconds
 
--- Cost Tracking
+-- Cost Tracking (log path owned by utils/ai-tracker.lua)
 M.track_costs = true
-M.log_file = vim.fn.stdpath("data") .. "/ai-usage.log"
 
 -- ============================================================================
 -- MODEL RESOLUTION
@@ -370,6 +369,13 @@ function M.call_ai(opts)
   end
   if not M.openrouter_key then
     opts.callback(nil, "OPENROUTER_API_KEY not set (add it to ~/.config/nvim/secrets.env)", nil)
+    return
+  end
+
+  local tracker = require("utils.ai-tracker")
+  local allowed, _, budget_msg = tracker.check_budget()
+  if not allowed then
+    opts.callback(nil, budget_msg, nil)
     return
   end
 

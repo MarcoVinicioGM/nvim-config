@@ -52,7 +52,8 @@ local function render_streaming(title_suffix, on_done)
 end
 
 -- ==================== RESULT WINDOW ====================
-local function show_result(model_name, title_suffix, text, usage)
+local function show_result(model_name, title_suffix, text, usage, req_opts)
+  req_opts = req_opts or {}
   local buf = buf_mgr.get()
   vim.bo[buf].modifiable = true
   buf_mgr.set_lines(vim.split(text, "\n"))
@@ -71,10 +72,15 @@ local function show_result(model_name, title_suffix, text, usage)
             if not input or input == "" then
               return
             end
-            M.send_request(model_name, {
+            M.send_request({
+              model = model_name,
               prompt = "CONTEXT:\n" .. text .. "\n\nFOLLOW-UP:\n" .. input,
               title = "Follow Up",
               temperature = 0.7,
+              max_tokens = req_opts.max_tokens,
+              target = req_opts.target,
+              open_buffer = req_opts.open_buffer,
+              filetype = req_opts.filetype,
             })
           end)
         end,
@@ -83,8 +89,11 @@ local function show_result(model_name, title_suffix, text, usage)
         key = "r",
         desc = "Apply first code block",
         action = function()
-          local target = last_context and last_context.target or apply.get_target()
-          apply.offer(target, text, {})
+          local target = req_opts.target or (last_context and last_context.target) or apply.get_target()
+          apply.offer(target, text, {
+            open_buffer = req_opts.open_buffer,
+            filetype = req_opts.filetype,
+          })
         end,
       },
     },
@@ -92,7 +101,7 @@ local function show_result(model_name, title_suffix, text, usage)
 end
 
 -- ==================== REQUEST ====================
--- req = { prompt, system, model, title, temperature, target, open_buffer, filetype }
+-- req = { prompt, system, model, title, temperature, max_tokens, target, open_buffer, filetype }
 function M.send_request(req)
   last_model = req.model or last_model
 
@@ -119,7 +128,12 @@ function M.send_request(req)
         return
       end
       on_finish()
-      show_result(req.model or last_model, req.title, data.text, usage)
+      show_result(req.model or last_model, req.title, data.text, usage, {
+        max_tokens = req.max_tokens,
+        target = req.target,
+        open_buffer = req.open_buffer,
+        filetype = req.filetype,
+      })
     end,
   })
 end
@@ -202,23 +216,39 @@ local function gather_context(intent)
   }
 end
 
-function M.ask(model_name, intent)
+-- M.ask(intent, opts)
+-- opts = { model = "...", user_prompt = "..." }
+-- Also accepts legacy M.ask(model_name, intent) if second arg is a string.
+function M.ask(intent, opts)
+  if type(opts) == "string" then
+    local legacy_model = intent
+    intent = opts
+    opts = { model = legacy_model }
+  end
+  opts = opts or {}
+
   -- General question: no buffer context, no apply flow.
   if intent == "ask_general" then
+    if opts.user_prompt and opts.user_prompt ~= "" then
+      M.send_request({
+        model = opts.model or "flash",
+        prompt = opts.user_prompt,
+        title = "Question",
+        temperature = 0.7,
+      })
+      return
+    end
     vim.ui.input({ prompt = "Ask AI: " }, function(input)
       if not input or input == "" then
         return
       end
-      M.send_request({ model = model_name or "flash", prompt = input, title = "Question", temperature = 0.7 })
+      M.send_request({ model = opts.model or "flash", prompt = input, title = "Question", temperature = 0.7 })
     end)
     return
   end
 
   if intent == "ask_code" then
-    vim.ui.input({ prompt = "Ask about Code: " }, function(input)
-      if not input or input == "" then
-        return
-      end
+    local function dispatch_code_question(input)
       local ctx = gather_context(intent)
       last_context = ctx
       local prompt = string.format(
@@ -229,19 +259,32 @@ function M.ask(model_name, intent)
         ctx.code
       )
       M.send_request({
-        model = model_name or "flash",
+        model = opts.model or "flash",
         prompt = prompt,
         title = "Code Question",
         temperature = 0.7,
         target = ctx.target,
+        filetype = ctx.filetype,
       })
+    end
+
+    if opts.user_prompt and opts.user_prompt ~= "" then
+      dispatch_code_question(opts.user_prompt)
+      return
+    end
+
+    vim.ui.input({ prompt = "Ask about Code: " }, function(input)
+      if not input or input == "" then
+        return
+      end
+      dispatch_code_question(input)
     end)
     return
   end
 
   local spec = INTENTS[intent]
   if not spec then
-    return vim.notify("Unknown intent: " .. intent, vim.log.levels.ERROR)
+    return vim.notify("Unknown intent: " .. tostring(intent), vim.log.levels.ERROR)
   end
 
   lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
@@ -252,11 +295,17 @@ function M.ask(model_name, intent)
       vim.notify("Linked context added: " .. source_lbl, vim.log.levels.INFO)
     end
 
+    local prompt = spec.build(ctx)
+    if opts.user_prompt and opts.user_prompt ~= "" then
+      prompt = prompt .. "\n\nUser request:\n" .. opts.user_prompt
+    end
+
     M.send_request({
-      model = spec.model,
-      prompt = spec.build(ctx),
+      model = opts.model or spec.model,
+      prompt = prompt,
       title = spec.title,
       temperature = spec.temperature,
+      max_tokens = spec.max_tokens,
       target = ctx.target,
       open_buffer = spec.open_buffer,
       filetype = ctx.filetype,
@@ -265,7 +314,7 @@ function M.ask(model_name, intent)
 end
 
 -- ==================== INSTANT CONTEXT (/ zero-input) ====================
--- <leader>ax: no typing. The model reads your cursor context (function,
+-- <leader>aw: no typing. The model reads your cursor context (function,
 -- diagnostics, linked implementation) and tells you what you're working on.
 function M.explain_here()
   lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
@@ -290,7 +339,14 @@ function M.explain_here()
         .. ctx.code
     end
 
-    M.send_request({ model = "flash", prompt = prompt, title = "Here", temperature = 0.1, target = ctx.target })
+    M.send_request({
+      model = "flash",
+      prompt = prompt,
+      title = "Here",
+      temperature = 0.1,
+      target = ctx.target,
+      filetype = ctx.filetype,
+    })
   end)
 end
 
@@ -302,7 +358,7 @@ function M.ask_smart()
     if not input or input == "" then
       return
     end
-    local system1 = require("utils.system1")
+    local ok_s1, system1 = pcall(require, "utils.system1")
 
     local route = function(label)
       local intent = label
@@ -311,10 +367,11 @@ function M.ask_smart()
         M.send_request({ model = "flash", prompt = input, title = "Question", temperature = 0.7 })
         return
       end
-      M.ask(nil, intent)
+      -- Preserve the user's typed prompt when routing to a code intent
+      M.ask(intent, { user_prompt = input })
     end
 
-    if system1 then
+    if ok_s1 and system1 then
       system1.choice(input, {
         instructions = "What does the user want done with their code?",
         criteria = { "explain", "test", "refactor", "docstring", "question" },
@@ -353,23 +410,29 @@ end
 
 -- ==================== GIT ====================
 function M.generate_commit_message()
-  local handle = io.popen("git diff --cached")
-  if not handle then
-    return
-  end
-  local diff = handle:read("*a")
-  handle:close()
+  vim.system(
+    { "git", "diff", "--cached" },
+    { text = true },
+    vim.schedule_wrap(function(obj)
+      if obj.code ~= 0 then
+        local err = (obj.stderr and obj.stderr ~= "") and obj.stderr or "git diff --cached failed"
+        vim.notify(err, vim.log.levels.ERROR)
+        return
+      end
+      local diff = obj.stdout or ""
+      if diff == "" then
+        vim.notify("No staged changes!", vim.log.levels.WARN)
+        return
+      end
 
-  if diff == "" then
-    return vim.notify("No staged changes!", vim.log.levels.WARN)
-  end
-
-  M.send_request({
-    model = "micro",
-    prompt = "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
-    title = "Commit Message",
-    temperature = 0.1,
-  })
+      M.send_request({
+        model = "micro",
+        prompt = "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
+        title = "Commit Message",
+        temperature = 0.1,
+      })
+    end)
+  )
 end
 
 -- ==================== MISC ====================
