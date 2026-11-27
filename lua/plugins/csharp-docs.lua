@@ -1,7 +1,9 @@
--- csharp-docs.lua (v2)
--- Cache -> LSP TypeResolver -> AI grounded via OpenRouter :online (real docs).
--- Ported from enhanced-csharp-docs-v2 (TypeResolver + rich formatter),
--- modernized: no local dotnet extractor, real sourceUrl via web search.
+-- csharp-docs.lua (v3)
+-- Docs-first architecture (Decision 8):
+--   1. Roslyn LSP hover XML summary (vim.lsp.buf_request_all, $0, <10ms)
+--      + deterministic official Microsoft Learn API URL.
+--   2. 90-day local cache for any previously expanded AI cards.
+--   3. Paid OpenRouter model ("flash") ONLY on explicit opt-in press (`e`).
 
 return {
   {
@@ -14,8 +16,8 @@ return {
       local ui = require("utils.ui-helpers")
 
       local config = {
-        cache_dir = vim.fn.stdpath("cache") .. "/csharp-docs-cache",
-        ai_model = "z-ai/glm-5.3-flash:online", -- web-grounded: real sourceUrl
+        cache_dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "csharp-docs-cache"),
+        ai_model = "flash", -- explicit opt-in expansion only
         cache_ttl = 60 * 60 * 24 * 90, -- 90 days
       }
 
@@ -25,10 +27,13 @@ return {
         show_table = true,
       }
 
+      local buf_mgr = ui.create_buffer_manager("CSharpDocs")
+      local win_mgr = ui.create_window_manager(buf_mgr)
+
       -- ==================== CACHE ====================
       local Cache = {}
       function Cache.get_path(key)
-        return config.cache_dir .. "/" .. vim.fn.sha256(key):sub(1, 16) .. ".json"
+        return vim.fs.joinpath(config.cache_dir, vim.fn.sha256(key):sub(1, 16) .. ".json")
       end
 
       function Cache.get(symbol, context)
@@ -52,37 +57,84 @@ return {
         end
       end
 
-      -- ==================== TYPE RESOLVER (LSP hover based) ====================
+      -- ==================== DETERMINISTIC DOC URL ====================
+      local function sanitize_api_segment(name)
+        if not name or name == "" then
+          return nil
+        end
+        -- Convert generic type syntax like List<T> or Dictionary<TKey, TValue> -> list-1 / dictionary-2
+        local s = name:gsub("<([^>]+)>", function(inner)
+          local _, commas = inner:gsub(",", "")
+          return "-" .. tostring(commas + 1)
+        end)
+        s = s:gsub("[^%w%.%-]", ""):lower()
+        s = s:gsub("^%.+", ""):gsub("%.+$", "")
+        return s ~= "" and s or nil
+      end
+
+      local function build_learn_url(type_name, symbol)
+        local full = nil
+        if type_name and type_name ~= "" then
+          if type_name:sub(-#symbol) == symbol then
+            full = type_name
+          else
+            full = type_name .. "." .. symbol
+          end
+        elseif symbol and symbol:find("%.") then
+          full = symbol
+        end
+        local slug = sanitize_api_segment(full)
+        if slug and (slug:match("^system%.") or slug:match("^microsoft%.")) then
+          return "https://learn.microsoft.com/en-us/dotnet/api/" .. slug
+        end
+        local query = vim.uri_encode(full or symbol or "")
+        return "https://learn.microsoft.com/en-us/search/?terms=" .. query .. "&scope=.NET"
+      end
+
+      -- ==================== TYPE RESOLVER (single buf_request_all) ====================
       local TypeResolver = {}
 
-      function TypeResolver.get_hover_text(bufnr, callback)
-        local params = vim.lsp.util.make_position_params()
-        vim.lsp.buf_request(bufnr, "textDocument/hover", params, function(err, result)
-          if err or not result or not result.contents then
-            callback(nil)
-            return
+      local function extract_hover_contents(contents)
+        local text = ""
+        if type(contents) == "string" then
+          text = contents
+        elseif type(contents) == "table" and contents.value then
+          text = contents.value
+        elseif type(contents) == "table" then
+          for _, item in ipairs(contents) do
+            if type(item) == "string" then
+              text = text .. "\n" .. item
+            elseif type(item) == "table" and item.value then
+              text = text .. "\n" .. item.value
+            end
           end
-          local text = ""
-          if type(result.contents) == "string" then
-            text = result.contents
-          elseif result.contents.value then
-            text = result.contents.value
-          elseif type(result.contents) == "table" then
-            for _, item in ipairs(result.contents) do
-              if type(item) == "string" then
-                text = text .. item
-              elseif item.value then
-                text = text .. item.value
+        end
+        return text:gsub("^%s+", ""):gsub("%s+$", "")
+      end
+
+      function TypeResolver.get_hover_text(bufnr, callback)
+        local clients = vim.lsp.get_clients({ bufnr = bufnr, method = "textDocument/hover" })
+        if not clients or #clients == 0 then
+          callback(nil)
+          return
+        end
+        local params = vim.lsp.util.make_position_params(0, clients[1].offset_encoding or "utf-16")
+        vim.lsp.buf_request_all(bufnr, "textDocument/hover", params, function(results)
+          for _, res in pairs(results or {}) do
+            if res and not res.err and res.result and res.result.contents then
+              local text = extract_hover_contents(res.result.contents)
+              if text ~= "" then
+                callback(text)
+                return
               end
             end
           end
-          text = text:gsub("```csharp", ""):gsub("```", ""):gsub("^%s+", ""):gsub("%s+$", "")
-          callback(text)
+          callback(nil)
         end)
       end
 
+      -- Single hover fetch: returns (type_name, hover_text) via callback.
       function TypeResolver.resolve(bufnr, symbol, callback)
-        -- Common extension methods live on System.Linq.Enumerable
         local ext_map = {
           Where = "System.Linq.Enumerable",
           Select = "System.Linq.Enumerable",
@@ -93,27 +145,44 @@ return {
           OrderBy = "System.Linq.Enumerable",
           GroupBy = "System.Linq.Enumerable",
         }
-        if ext_map[symbol] then
-          callback(ext_map[symbol])
-          return
-        end
-        TypeResolver.get_hover_text(bufnr, function(text)
-          if not text then
-            callback(nil)
+        TypeResolver.get_hover_text(bufnr, function(hover_text)
+          if ext_map[symbol] then
+            callback(ext_map[symbol], hover_text)
             return
           end
-          callback(text:match("([%w%.]+)%." .. symbol))
+          if not hover_text then
+            callback(nil, nil)
+            return
+          end
+          local stripped = hover_text:gsub("```csharp", ""):gsub("```", "")
+          local fqn = stripped:match("([%w%.]+)%." .. vim.pesc(symbol))
+            or stripped:match("([%w%.]+%." .. vim.pesc(symbol) .. ")")
+          callback(fqn, hover_text)
         end)
       end
 
-      -- ==================== FORMATTER (rich, ported) ====================
+      -- ==================== WINDOW RENDERER (single non-stacking float) ====================
+      local function render_window(lines, title, footer, extra_keymaps)
+        local buf = buf_mgr.get()
+        vim.bo[buf].modifiable = true
+        buf_mgr.set_lines(lines)
+        buf_mgr.set_filetype("markdown")
+        vim.bo[buf].modifiable = false
+        win_mgr.show({
+          title = title or " C# Docs ",
+          footer = footer or " q close ",
+          extra_keymaps = extra_keymaps,
+        })
+      end
+
+      -- ==================== AI RESULT FORMATTER ====================
       local function format_result(data)
         local lines = {}
         local add = function(l)
           table.insert(lines, l)
         end
 
-        add("# " .. (data.symbol or "Docs") .. " — AI Enhanced (web-grounded)")
+        add("# " .. (data.symbol or "Docs") .. " — Expanded Reference")
         add("")
         add("**Type:** `" .. (data.type or "Unknown") .. "`")
         if data.typeDescription then
@@ -123,7 +192,7 @@ return {
           add("**Overloads:** " .. data.overloadCount)
         end
         if data.sourceUrl then
-          add("Source: [" .. data.sourceUrl .. "](" .. data.sourceUrl .. ")")
+          add("**Official Doc:** [" .. data.sourceUrl .. "](" .. data.sourceUrl .. ")")
         end
         add("")
         add("---")
@@ -196,59 +265,61 @@ return {
         end
 
         add("---")
-        add("**Keys:** `q` Close | `t` Toggle Table")
+        add("**Keys:** `d` Open official doc | `t` Toggle Table | `q` Close")
         return lines
       end
 
-      local function show_docs(data)
+      local function show_ai_docs(data)
         local lines = format_result(data)
-        ui.create_floating_window(lines, {
-          title = " C# Smart Docs ",
-          footer = " q close | t toggle table ",
-          filetype = "markdown",
-          extra_keymaps = {
-            {
-              key = "t",
-              action = function()
-                state.show_table = not state.show_table
-                show_docs(data)
-              end,
-              desc = "Toggle Comparison Table",
-            },
+        render_window(lines, " C# Smart Docs (Expanded) ", " d open doc | t toggle table | q close ", {
+          {
+            key = "t",
+            action = function()
+              state.show_table = not state.show_table
+              show_ai_docs(data)
+            end,
+            desc = "Toggle Comparison Table",
+          },
+          {
+            key = "d",
+            action = function()
+              if data.sourceUrl and data.sourceUrl ~= "" then
+                vim.ui.open(data.sourceUrl)
+              end
+            end,
+            desc = "Open Official Doc",
           },
         })
       end
 
-      -- ==================== FETCH ====================
-      local function fetch_ai_docs(symbol, context_text, rid)
+      -- ==================== OPT-IN PAID AI EXPANSION ====================
+      local function fetch_ai_docs(symbol, context_text, learn_url, rid)
         if rid ~= state.request_id then
           return
         end
 
         local cached = Cache.get(symbol, context_text)
         if cached then
-          vim.notify("Loaded from cache", vim.log.levels.INFO)
           state.last_result = cached
-          show_docs(cached)
+          show_ai_docs(cached)
           return
         end
 
-        vim.notify("Searching official docs for " .. symbol .. "…", vim.log.levels.INFO)
+        vim.notify("Expanding C# docs for " .. symbol .. " via OpenRouter…", vim.log.levels.INFO)
 
         local prompt = string.format(
           [[
-TASK: Generate documentation for the C# symbol: %s
-TYPE: %s
-CONTEXT: %s
+TASK: Generate concise reference documentation for the C# symbol: %s
+TYPE/CONTEXT: %s
+OFFICIAL URL: %s
 
-Use your knowledge of official Microsoft Learn documentation.
-Return ONLY valid JSON (no markdown) with this structure:
+Return ONLY valid JSON (no markdown fences) with this structure:
 {
   "symbol": "Name",
   "type": "ContainingType",
   "typeDescription": "Summary",
-  "overloadCount": 3,
-  "sourceUrl": "https://learn.microsoft.com/...",
+  "overloadCount": 1,
+  "sourceUrl": "%s",
   "quickStart": "One sentence summary",
   "mostCommon": "Signature of most common overload",
   "commonPatterns": [ { "title": "Name", "description": "Desc", "example": "code" } ],
@@ -258,40 +329,95 @@ Return ONLY valid JSON (no markdown) with this structure:
 ]],
           symbol,
           context_text or "unknown",
-          context_text or "No additional context"
+          learn_url or "",
+          learn_url or ""
         )
 
         ai.call_ai({
           model = config.ai_model,
           prompt = prompt,
-          system = "You are a documentation generator. Output only raw JSON.",
+          system = "You are a concise .NET reference generator. Output only raw JSON.",
           temperature = 0,
           stream = false,
-          operation = "C# Docs: " .. symbol,
+          operation = "C# Docs Expand: " .. symbol,
           show_notification = false,
           callback = function(data, err)
             if rid ~= state.request_id then
               return
             end
             if err then
-              vim.schedule(function()
-                vim.notify("AI docs failed: " .. err, vim.log.levels.ERROR)
-              end)
+              vim.notify("AI docs expansion failed: " .. err, vim.log.levels.ERROR)
               return
             end
             local text = data.text:gsub("```json", ""):gsub("```", ""):gsub("^%s+", ""):gsub("%s+$", "")
             local ok, json = pcall(vim.fn.json_decode, text)
             if not ok or not json or not json.symbol then
-              vim.schedule(function()
-                vim.notify("Failed to parse AI docs (first 200 chars): " .. text:sub(1, 200), vim.log.levels.ERROR)
-              end)
+              vim.notify("Failed to parse AI docs (first 200 chars): " .. text:sub(1, 200), vim.log.levels.ERROR)
               return
             end
+            if not json.sourceUrl or json.sourceUrl == "" then
+              json.sourceUrl = learn_url
+            end
             Cache.set(symbol, context_text, json)
-            vim.schedule(function()
-              show_docs(json)
-            end)
+            state.last_result = json
+            show_ai_docs(json)
           end,
+        })
+      end
+
+      -- ==================== LSP-FIRST CARD ($0, <10ms) ====================
+      local function show_lsp_first_docs(symbol, type_name, hover_text, rid)
+        local learn_url = build_learn_url(type_name, symbol)
+        local context_text = type_name and ("Containing type: " .. type_name)
+          or (hover_text and ("Hover: " .. hover_text) or nil)
+
+        -- If user already paid to expand this symbol before, serve cached expansion immediately.
+        local cached = Cache.get(symbol, context_text)
+        if cached then
+          state.last_result = cached
+          show_ai_docs(cached)
+          return
+        end
+
+        local lines = {
+          "# " .. symbol .. " — Official Docs (LSP + Microsoft Learn)",
+          "",
+          "**Type:** `" .. (type_name or "Unresolved (no Roslyn hover)") .. "`",
+          "**Official Doc:** [" .. learn_url .. "](" .. learn_url .. ")",
+          "",
+          "---",
+          "",
+          "## Roslyn LSP Hover / XML Summary",
+          "",
+        }
+        if hover_text and hover_text ~= "" then
+          for _, l in ipairs(vim.split(hover_text, "\n")) do
+            table.insert(lines, l)
+          end
+        else
+          table.insert(lines, "_No LSP hover available (attach Roslyn LSP or press `d` to open Microsoft Learn)._")
+        end
+        vim.list_extend(lines, {
+          "",
+          "---",
+          "**Keys:** `d` Open Microsoft Learn | `e` Expand with AI (paid opt-in) | `q` Close",
+        })
+
+        render_window(lines, " C# Docs (LSP-first, $0) ", " d open doc | e AI expand | q close ", {
+          {
+            key = "d",
+            action = function()
+              vim.ui.open(learn_url)
+            end,
+            desc = "Open Microsoft Learn",
+          },
+          {
+            key = "e",
+            action = function()
+              fetch_ai_docs(symbol, context_text, learn_url, rid)
+            end,
+            desc = "Expand with AI (opt-in)",
+          },
         })
       end
 
@@ -304,25 +430,15 @@ Return ONLY valid JSON (no markdown) with this structure:
         state.request_id = state.request_id + 1
         local rid = state.request_id
 
-        TypeResolver.resolve(vim.api.nvim_get_current_buf(), symbol, function(type_name)
+        TypeResolver.resolve(vim.api.nvim_get_current_buf(), symbol, function(type_name, hover_text)
           if rid ~= state.request_id then
             return
           end
-          local context = type_name and ("Containing type: " .. type_name) or nil
-          if not type_name then
-            TypeResolver.get_hover_text(vim.api.nvim_get_current_buf(), function(hover)
-              if rid ~= state.request_id then
-                return
-              end
-              fetch_ai_docs(symbol, hover and ("Hover: " .. hover) or context, rid)
-            end)
-            return
-          end
-          fetch_ai_docs(symbol, context, rid)
+          show_lsp_first_docs(symbol, type_name, hover_text, rid)
         end)
       end
 
-      vim.keymap.set("n", "<leader>ch", fetch_docs, { desc = "C# Smart Docs (AI, web-grounded)" })
+      vim.keymap.set("n", "<leader>ch", fetch_docs, { desc = "C# Docs (LSP + Microsoft Learn)" })
       vim.api.nvim_create_user_command("CSharpDocsClearCache", function()
         if vim.fn.isdirectory(config.cache_dir) == 1 then
           vim.fn.delete(config.cache_dir, "rf")

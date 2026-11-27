@@ -27,6 +27,22 @@ vim.keymap.set("n", "<leader>q", function()
 end, { desc = "Close Buffer" })
 vim.keymap.set("n", "<leader>w", "<C-w>q", { desc = "Close Window (Split)" })
 
+-- View/Buffer maps (always available, moved out of C# ft-lazy block)
+vim.keymap.set("n", "<leader>vb", "<cmd>e #<cr>", { desc = "Switch to Other Buffer" })
+vim.keymap.set("n", "<leader>vd", function()
+  if package.loaded.snacks then
+    require("snacks").bufdelete()
+  else
+    vim.cmd("bdelete")
+  end
+end, { desc = "Delete Buffer" })
+vim.keymap.set("n", "<leader>vo", function()
+  if package.loaded.snacks then
+    require("snacks").bufdelete.other()
+  end
+end, { desc = "Delete Other Buffers" })
+vim.keymap.set("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
+
 -- Custom Command: Sparse Checkout (Clone Specific Folders)
 vim.api.nvim_create_user_command("GitCloneSparse", function()
   local url = vim.fn.input("Repo URL: ")

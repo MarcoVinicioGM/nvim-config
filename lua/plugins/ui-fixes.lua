@@ -31,19 +31,8 @@ return {
         })
       end
 
-      -- === SIGNATURE HELP HANDLER ===
-      vim.lsp.handlers["textDocument/signatureHelp"] = function(_, result, ctx, config)
-        if not (result and result.signatures and result.signatures[1]) then return end
-        local lines = vim.lsp.util.convert_signature_help_to_markdown_lines(result)
-        lines = vim.lsp.util.trim_empty_lines(lines)
-        if vim.tbl_isempty(lines) then return end
-
-        ui.create_floating_window(lines, {
-          title = " Signature Help ",
-          filetype = "markdown",
-          bufhidden = "wipe",
-        })
-      end
+      -- Note: textDocument/signatureHelp is handled exclusively by
+      -- ray-x/lsp_signature.nvim in lua/plugins/ui-enhancements.lua.
     end,
   },
 }

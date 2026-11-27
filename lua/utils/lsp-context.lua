@@ -26,19 +26,53 @@ function M.enclosing_node_range(bufnr, lnum)
   return nil
 end
 
+-- Normalize Location, LocationLink, or Location[] / LocationLink[] into { uri, range }.
+local function extract_first_location(result)
+  if type(result) ~= "table" or vim.tbl_isempty(result) then
+    return nil
+  end
+  local item = (result.uri or result.targetUri) and result or result[1]
+  if type(item) ~= "table" then
+    return nil
+  end
+  local uri = item.uri or item.targetUri
+  local range = item.range or item.targetSelectionRange or item.targetRange
+  if uri and range and range.start then
+    return { uri = uri, range = range }
+  end
+  return nil
+end
+
 -- Source of the definition under the cursor (LSP + treesitter expansion).
+-- Uses vim.lsp.buf_request_all so callback fires exactly once across all clients.
 function M.get_implementation_context(callback)
-  local params = vim.lsp.util.make_position_params()
-  local handler = function(err, result, ctx, config)
-    if err or not result or vim.tbl_isempty(result) then
+  local clients = vim.lsp.get_clients({ bufnr = 0, method = "textDocument/definition" })
+  if not clients or #clients == 0 then
+    callback(nil, nil)
+    return
+  end
+
+  local params = vim.lsp.util.make_position_params(0, clients[1].offset_encoding or "utf-16")
+  vim.lsp.buf_request_all(0, "textDocument/definition", params, function(results)
+    local location = nil
+    for _, res in pairs(results or {}) do
+      if res and not res.err and res.result then
+        location = extract_first_location(res.result)
+        if location then
+          break
+        end
+      end
+    end
+
+    if not location then
       callback(nil, nil)
       return
     end
-    local location = result[1] -- Take first definition
+
     local bufnr = vim.uri_to_bufnr(location.uri)
     local range = location.range
     if not vim.api.nvim_buf_is_loaded(bufnr) then
-      vim.fn.bufload(bufnr)
+      pcall(vim.fn.bufload, bufnr)
     end
     local node_range = M.enclosing_node_range(bufnr, range.start.line + 1)
     if node_range then
@@ -46,15 +80,15 @@ function M.get_implementation_context(callback)
       callback(table.concat(lines, "\n"), "Implementation")
       return
     end
+    local end_line = (range["end"] and range["end"].line or range.start.line) + 10
     local lines = vim.api.nvim_buf_get_lines(
       bufnr,
       range.start.line,
-      math.min(range["end"].line + 10, vim.api.nvim_buf_line_count(bufnr)),
+      math.min(end_line, vim.api.nvim_buf_line_count(bufnr)),
       false
     )
     callback(table.concat(lines, "\n"), "LSP Range")
-  end
-  vim.lsp.buf_request(0, "textDocument/definition", params, handler)
+  end)
 end
 
 return M

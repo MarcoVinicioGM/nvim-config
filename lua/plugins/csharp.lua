@@ -16,15 +16,11 @@ return {
           roslynator_enabled = true,
           config = {
             capabilities = require("blink.cmp").get_lsp_capabilities(),
-            handlers = {
-              ["textDocument/publishDiagnostics"] = vim.lsp.with(
-                vim.lsp.diagnostic.on_publish_diagnostics, {
-                  filter = function(diagnostic)
-                    return diagnostic.code ~= "IDE0001"
-                  end,
-                }
-              ),
-            },
+            -- Note: Neovim 0.10 ignores `{ filter = ... }` passed to
+            -- vim.lsp.diagnostic.on_publish_diagnostics. Suppress noisy Roslyn
+            -- style diagnostics (e.g. IDE0001) via project `.editorconfig`:
+            --   [*.cs]
+            --   dotnet_diagnostic.IDE0001.severity = none
             settings = {
               ["csharp|inlay_hints"] = {
                 csharp_enable_inlay_hints_for_implicit_object_creation = true,
@@ -48,27 +44,29 @@ return {
         },
         picker = "telescope",
         terminal = function(path, action, args)
+          args = args or ""
           local commands = {
             run = "dotnet run --project " .. path .. " " .. args,
             test = "dotnet test " .. path .. " " .. args,
             restore = "dotnet restore " .. path .. " " .. args,
             build = "dotnet build " .. path .. " " .. args,
           }
-          local command = commands[action] .. "\r"
-          vim.cmd("vsplit")
-          vim.cmd("term " .. command)
+          local command = commands[action]
+          if not command then
+            vim.notify("easy-dotnet: unknown terminal action: " .. tostring(action), vim.log.levels.ERROR)
+            return
+          end
+          vim.cmd("vsplit | enew")
+          local chan = vim.fn.termopen(vim.o.shell)
+          if chan and chan > 0 then
+            vim.api.nvim_chan_send(chan, command .. "\n")
+          end
         end,
       })
 
-      -- Keymaps
+      -- C# keymaps (buffer maps <leader>v* live in lua/config/keymaps.lua so
+      -- they work even before a .cs file is opened).
       local k = vim.keymap.set
-      
-      -- Move buffer maps to <leader>v (View) to free up <leader>b for Debugging
-      k("n", "<leader>vb", "<cmd>e #<cr>", { desc = "Switch to Other Buffer" })
-      k("n", "<leader>vd", function() Snacks.bufdelete() end, { desc = "Delete Buffer" })
-      k("n", "<leader>vo", function() Snacks.bufdelete.other() end, { desc = "Delete Other Buffers" })
-      k("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
-
       k("n", "<leader>cp", function() require("easy-dotnet").run_project() end, { desc = ".NET Run Project" })
       k("n", "<leader>cb", function()
         vim.cmd("vsplit")
@@ -95,9 +93,27 @@ return {
       dap.listeners.before.event_terminated.dapui_config = function() dapui.close() end
       dap.listeners.before.event_exited.dapui_config = function() dapui.close() end
 
+      local function resolve_netcoredbg()
+        local from_path = vim.fn.exepath("netcoredbg")
+        if from_path ~= "" then
+          return from_path
+        end
+        local mason_bin = vim.fs.joinpath(vim.fn.stdpath("data"), "mason", "bin")
+        local candidates = vim.fn.has("win32") == 1
+            and { "netcoredbg.exe", "netcoredbg.cmd", "netcoredbg" }
+          or { "netcoredbg" }
+        for _, name in ipairs(candidates) do
+          local full = vim.fs.joinpath(mason_bin, name)
+          if vim.fn.executable(full) == 1 then
+            return full
+          end
+        end
+        return vim.fs.joinpath(mason_bin, candidates[1])
+      end
+
       dap.adapters.coreclr = {
         type = "executable",
-        command = vim.fn.stdpath("data") .. "/mason/bin/netcoredbg",
+        command = resolve_netcoredbg(),
         args = { "--interpreter=vscode" },
       }
 
@@ -140,7 +156,7 @@ return {
       adapters = {
         ["neotest-dotnet"] = {
           discovery_root = "project",
-          dap = { adapter_name = "netcoredbg" },
+          dap = { adapter_name = "coreclr" },
           -- Support NUnit and TUnit attributes
           custom_attributes = {
             xunit = { "Fact", "Theory" },
