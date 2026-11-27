@@ -216,8 +216,41 @@ local function gather_context(intent)
   }
 end
 
+-- ==================== STUDY-MODE SOCRATIC GUARD (PLAN §4 Rank 9) ====================
+-- In study mode on a .cs buffer with an active coach finding at the cursor,
+-- <leader>ae and <leader>aw first offer the Coach card ([n] next hint / [a] continue to AI,
+-- logging bypassed_ladder = true). Work mode leaves these tools direct.
+local function maybe_socratic_guard(action_label, continue_fn, opts)
+  if opts and opts.skip_socratic_guard then
+    continue_fn()
+    return
+  end
+  if vim.bo.filetype ~= "cs" then
+    continue_fn()
+    return
+  end
+  local ok_lad, ladder = pcall(require, "coach.ladder")
+  local ok_ui, coach_ui = pcall(require, "coach.ui")
+  if not (ok_lad and ok_ui and ladder.get_mode and ladder.find_episode_at and coach_ui.open_guard_card) then
+    continue_fn()
+    return
+  end
+  if ladder.get_mode() ~= "study" then
+    continue_fn()
+    return
+  end
+  local bufnr = vim.api.nvim_get_current_buf()
+  local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local ep = ladder.find_episode_at(bufnr, lnum, 1)
+  if not ep then
+    continue_fn()
+    return
+  end
+  coach_ui.open_guard_card(ep, action_label, continue_fn)
+end
+
 -- M.ask(intent, opts)
--- opts = { model = "...", user_prompt = "..." }
+-- opts = { model = "...", user_prompt = "...", skip_socratic_guard = bool }
 -- Also accepts legacy M.ask(model_name, intent) if second arg is a string.
 function M.ask(intent, opts)
   if type(opts) == "string" then
@@ -287,67 +320,80 @@ function M.ask(intent, opts)
     return vim.notify("Unknown intent: " .. tostring(intent), vim.log.levels.ERROR)
   end
 
-  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
-    local ctx = gather_context(intent)
-    last_context = ctx
-    if impl_code then
-      ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
-      vim.notify("Linked context added: " .. source_lbl, vim.log.levels.INFO)
-    end
+  local function dispatch_intent()
+    lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+      local ctx = gather_context(intent)
+      last_context = ctx
+      if impl_code then
+        ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
+        vim.notify("Linked context added: " .. source_lbl, vim.log.levels.INFO)
+      end
 
-    local prompt = spec.build(ctx)
-    if opts.user_prompt and opts.user_prompt ~= "" then
-      prompt = prompt .. "\n\nUser request:\n" .. opts.user_prompt
-    end
+      local prompt = spec.build(ctx)
+      if opts.user_prompt and opts.user_prompt ~= "" then
+        prompt = prompt .. "\n\nUser request:\n" .. opts.user_prompt
+      end
 
-    M.send_request({
-      model = opts.model or spec.model,
-      prompt = prompt,
-      title = spec.title,
-      temperature = spec.temperature,
-      max_tokens = spec.max_tokens,
-      target = ctx.target,
-      open_buffer = spec.open_buffer,
-      filetype = ctx.filetype,
-    })
-  end)
+      M.send_request({
+        model = opts.model or spec.model,
+        prompt = prompt,
+        title = spec.title,
+        temperature = spec.temperature,
+        max_tokens = spec.max_tokens,
+        target = ctx.target,
+        open_buffer = spec.open_buffer,
+        filetype = ctx.filetype,
+      })
+    end)
+  end
+
+  if intent == "explain" then
+    maybe_socratic_guard("<leader>ae (Explain/Fix)", dispatch_intent, opts)
+    return
+  end
+
+  dispatch_intent()
 end
 
 -- ==================== INSTANT CONTEXT (/ zero-input) ====================
 -- <leader>aw: no typing. The model reads your cursor context (function,
 -- diagnostics, linked implementation) and tells you what you're working on.
-function M.explain_here()
-  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
-    local ctx = gather_context("explain")
-    last_context = ctx
-    if impl_code then
-      ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
-    end
+function M.explain_here(opts)
+  local function dispatch_here()
+    lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+      local ctx = gather_context("explain")
+      last_context = ctx
+      if impl_code then
+        ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
+      end
 
-    local prompt
-    if ctx.errors ~= "" then
-      prompt = "I'm stopped on this code with an error. What am I looking at, why is it failing, and what's the likely fix?\n\nFiletype: "
-        .. ctx.filetype
-        .. "\nError: "
-        .. ctx.errors
-        .. "\n\nCode:\n"
-        .. ctx.code
-    else
-      prompt = "What am I working on here? Explain what this code does, how it fits the surrounding file, and anything I should be careful about. Be brief and concrete.\n\nFiletype: "
-        .. ctx.filetype
-        .. "\n\nCode:\n"
-        .. ctx.code
-    end
+      local prompt
+      if ctx.errors ~= "" then
+        prompt = "I'm stopped on this code with an error. What am I looking at, why is it failing, and what's the likely fix?\n\nFiletype: "
+          .. ctx.filetype
+          .. "\nError: "
+          .. ctx.errors
+          .. "\n\nCode:\n"
+          .. ctx.code
+      else
+        prompt = "What am I working on here? Explain what this code does, how it fits the surrounding file, and anything I should be careful about. Be brief and concrete.\n\nFiletype: "
+          .. ctx.filetype
+          .. "\n\nCode:\n"
+          .. ctx.code
+      end
 
-    M.send_request({
-      model = "flash",
-      prompt = prompt,
-      title = "Here",
-      temperature = 0.1,
-      target = ctx.target,
-      filetype = ctx.filetype,
-    })
-  end)
+      M.send_request({
+        model = "flash",
+        prompt = prompt,
+        title = "Here",
+        temperature = 0.1,
+        target = ctx.target,
+        filetype = ctx.filetype,
+      })
+    end)
+  end
+
+  maybe_socratic_guard("<leader>aw (What is this?)", dispatch_here, opts)
 end
 
 -- ==================== SMART ROUTER (System 1) ====================

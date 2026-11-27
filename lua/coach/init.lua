@@ -1,7 +1,7 @@
 -- coach/init.lua
--- Entry point for the local-first C# Coach core (Phase 2).
+-- Entry point for the local-first C# Coach (Phase 2 + Phase 3).
 -- Zero external dependencies required; degrades cleanly offline without
--- Roslyn, dotnet, git, or Laya.
+-- Roslyn, dotnet, git, neotest, nvim-dap, or Laya.
 
 local M = {}
 
@@ -15,14 +15,17 @@ M.config = {
   laya_url = vim.env.COACH_LAYA_URL or "http://127.0.0.1:8720",
   tutor_url = vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850",
   study_markers = { ".coach-study", "CURRICULUM.md", ".study-mode" },
-  debounce_ms = 400,
+  debounce_ms = 400, -- Tier 0/1 scan debounce on save/DiagnosticChanged
+  tier2_debounce_ms = 900, -- C4: >=800ms debounce for async CPU Laya (~340ms/call)
+  tier2_noise_gate = true,
   hunk_scoped = true,
   whisper_mode = true,
 }
 
 local state = {
   initialized = false,
-  timers = {}, -- [bufnr] = uv_timer
+  timers = {}, -- [bufnr] = uv_timer (Tier 0/1)
+  tier2_timers = {}, -- [bufnr] = uv_timer (Tier 2 Laya noise gate)
 }
 
 local function project_root_for(bufnr)
@@ -43,15 +46,77 @@ local function file_hash_for(bufnr)
   return vim.fn.sha256(name):sub(1, 16)
 end
 
-local function cancel_timer(bufnr)
-  local t = state.timers[bufnr]
+local function cancel_timer(map, bufnr)
+  local t = map[bufnr]
   if t then
     pcall(function()
       t:stop()
       t:close()
     end)
-    state.timers[bufnr] = nil
+    map[bufnr] = nil
   end
+end
+
+local function snippet_for_episode(bufnr, ep)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return ep.message or ""
+  end
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  local s = math.max(0, (ep.lnum or 0) - 3)
+  local e = math.min(total, (ep.end_lnum or ep.lnum or 0) + 5)
+  return table.concat(vim.api.nvim_buf_get_lines(bufnr, s, e, false), "\n")
+end
+
+--- Schedule debounced (>=800ms per C4) async Tier 2 Laya noise-gate pass for newly surfaced L0 episodes.
+--- Runs sequentially (max 1-3 episodes), 1500ms hard timeout; degrades to Tier 0/1 when offline.
+local function schedule_tier2_noise_gate(bufnr, episodes)
+  if not M.config.tier2_noise_gate or not episodes or #episodes == 0 then
+    return
+  end
+  cancel_timer(state.tier2_timers, bufnr)
+
+  local candidates = {}
+  for _, ep in ipairs(episodes) do
+    if (ep.max_level_viewed or 0) == 0 and not ep.tier2_checked then
+      table.insert(candidates, ep)
+    end
+  end
+  if #candidates == 0 then
+    return
+  end
+
+  local delay = math.max(800, tonumber(M.config.tier2_debounce_ms) or 900)
+  local timer = vim.uv.new_timer()
+  state.tier2_timers[bufnr] = timer
+  timer:start(
+    delay,
+    0,
+    vim.schedule_wrap(function()
+      cancel_timer(state.tier2_timers, bufnr)
+      if not vim.api.nvim_buf_is_valid(bufnr) then
+        return
+      end
+      local idx = 1
+      local function check_next()
+        if idx > #candidates or not vim.api.nvim_buf_is_valid(bufnr) then
+          return
+        end
+        local ep = candidates[idx]
+        idx = idx + 1
+        ep.tier2_checked = true
+        local snippet = snippet_for_episode(bufnr, ep)
+        ladder.triage_finding_laya(ep, snippet, function(res)
+          if res and res.decision == "stay_silent" and vim.api.nvim_buf_is_valid(bufnr) then
+            if ladder.suppress_episode(bufnr, ep.id) then
+              ui.publish_hints(bufnr, ladder.get_episodes(bufnr))
+            end
+          end
+          check_next()
+        end)
+      end
+      check_next()
+    end)
+  )
 end
 
 function M.scan_buffer(bufnr, opts)
@@ -77,6 +142,11 @@ function M.scan_buffer(bufnr, opts)
   })
 
   ui.publish_hints(bufnr, episodes)
+
+  if opts and opts.run_tier2 then
+    schedule_tier2_noise_gate(bufnr, episodes)
+  end
+
   return episodes
 end
 
@@ -87,7 +157,7 @@ local function schedule_scan(bufnr, is_save)
   if is_save then
     ladder.record_save(bufnr)
   end
-  cancel_timer(bufnr)
+  cancel_timer(state.timers, bufnr)
 
   local timer = vim.uv.new_timer()
   state.timers[bufnr] = timer
@@ -95,9 +165,9 @@ local function schedule_scan(bufnr, is_save)
     M.config.debounce_ms,
     0,
     vim.schedule_wrap(function()
-      cancel_timer(bufnr)
+      cancel_timer(state.timers, bufnr)
       if vim.api.nvim_buf_is_valid(bufnr) then
-        M.scan_buffer(bufnr)
+        M.scan_buffer(bufnr, { run_tier2 = is_save })
       end
     end)
   )
@@ -110,7 +180,6 @@ function M.open_card_at_cursor()
   local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
   local ep = ladder.find_episode_near(bufnr, lnum)
   if not ep and vim.bo[bufnr].filetype == "cs" then
-    -- Run an explicit on-demand full-buffer scan if user asks for <leader>mc
     M.scan_buffer(bufnr, { hunk_scoped = false })
     ep = ladder.find_episode_near(bufnr, lnum)
   end
@@ -151,7 +220,7 @@ function M.escape_hatch_explain()
 
   pcall(ledger.record, {
     mode = "work",
-    event_type = "hint_escalated",
+    event_type = "bypassed_ladder",
     rule_id = ep and ep.rule_id or "DIRECT_ESCAPE",
     habit_category = ep and ep.habit_category or "general",
     blind_spot_match = ep and ep.blind_spot_match or false,
@@ -162,40 +231,29 @@ function M.escape_hatch_explain()
     project_root = project_root_for(bufnr),
   })
 
-  require("ai-tools").ask("explain")
+  require("ai-tools").ask("explain", { skip_socratic_guard = true })
 end
 
-function M.capture_concept()
-  local word = vim.fn.expand("<cword>")
-  if not word or word == "" then
-    vim.notify("Coach: place cursor on a symbol to capture.", vim.log.levels.INFO)
-    return
-  end
-  local bufnr = vim.api.nvim_get_current_buf()
-  pcall(ledger.record, {
-    mode = ladder.get_mode(),
-    event_type = "concept_captured",
-    rule_id = "CONCEPT",
-    habit_category = "general",
-    level = 0,
-    max_level_viewed = 0,
-    project_root = project_root_for(bufnr),
-  })
-  vim.notify("Coach: captured concept '" .. word .. "' to local ledger (Study Studio sync arrives in Phase 3/4).", vim.log.levels.INFO)
+function M.capture_concept(opts)
+  require("coach.capture").capture_at_cursor(opts)
 end
 
-function M.diff_coach()
-  vim.notify("Coach: commit-time diff coach (<leader>md) arrives in Phase 3.", vim.log.levels.INFO)
+function M.diff_coach(opts)
+  require("coach.diff_coach").review_staged(opts)
 end
 
 function M.weekly_review()
-  -- In Phase 2, surface the 7-day rolling ledger summary directly.
+  -- Phase 5 ships coach/review.lua; until then surface the rolling 7-day ledger view.
   ui.open_ledger()
 end
 
 function M.sync_tutor()
   vim.notify(
-    string.format("Coach: Study Studio sync (%s) arrives in Phase 4. Local events are safely spooled in %s.", M.config.tutor_url, ledger.get_path()),
+    string.format(
+      "Coach: Study Studio sync (%s) arrives in Phase 4. Local events are safely spooled in %s.",
+      M.config.tutor_url,
+      ledger.get_path()
+    ),
     vim.log.levels.INFO
   )
 end
@@ -251,6 +309,14 @@ local function register_commands()
   vim.api.nvim_create_user_command("CoachLedger", function()
     M.open_ledger()
   end, { desc = "Open Coach Mistake Ledger" })
+
+  vim.api.nvim_create_user_command("CoachDiff", function()
+    M.diff_coach()
+  end, { desc = "Run commit-time Socratic diff review on staged *.cs" })
+
+  vim.api.nvim_create_user_command("CoachCapture", function()
+    M.capture_concept()
+  end, { desc = "Capture C# concept at cursor into local inbox" })
 end
 
 function M.setup(opts)
@@ -271,6 +337,11 @@ function M.setup(opts)
   register_commands()
   keymaps.apply()
 
+  -- Softly attach neotest failure coach if neotest is already loaded (no hard dep)
+  pcall(function()
+    require("coach.test_coach").attach()
+  end)
+
   local group = vim.api.nvim_create_augroup("CoachCore", { clear = true })
 
   vim.api.nvim_create_autocmd("BufWritePost", {
@@ -285,7 +356,6 @@ function M.setup(opts)
     group = group,
     pattern = "*.cs",
     callback = function(ev)
-      -- Skip events caused by our own coach namespace
       if ev.data and ev.data.namespace == ui.ns then
         return
       end
@@ -296,7 +366,8 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("BufUnload", {
     group = group,
     callback = function(ev)
-      cancel_timer(ev.buf)
+      cancel_timer(state.timers, ev.buf)
+      cancel_timer(state.tier2_timers, ev.buf)
       ladder.clear_buffer(ev.buf)
     end,
   })

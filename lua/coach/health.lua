@@ -1,17 +1,61 @@
 -- coach/health.lua
--- :checkhealth coach — verifies Neovim 0.10.4 APIs, Treesitter c_sharp parser,
--- Roslyn client, rules catalog, Laya/Tutor endpoints, ledger, and AI budget.
+-- :checkhealth coach — reports:
+--   1. Neovim version + 0.10.4 API availability
+--   2. Active coach mode (study vs work) + rules catalog
+--   3. Treesitter c_sharp parser presence
+--   4. Roslyn C# LSP client attached?
+--   5. Laya /health (live bounded GET: status, device, threads)
+--   6. Study Studio reachability (COACH_TUTOR_URL, bounded GET only)
+--   7. Ledger size & queue lag (events.jsonl, unsynced bytes, inbox, pending diffs)
+--   8. Daily OpenRouter spend vs soft/hard budget
 
 local M = {}
+
+local PROBE_TIMEOUT_SEC = "2"
+local PROBE_WAIT_MS = 2500
+
+local function bounded_http_get(url)
+  if not (vim and vim.system) then
+    return nil, nil, "vim.system unavailable"
+  end
+  local marker = "\n__HEALTH_STATUS__:"
+  local ok_run, proc = pcall(vim.system, {
+    "curl",
+    "-sS",
+    "--max-time",
+    PROBE_TIMEOUT_SEC,
+    "--connect-timeout",
+    PROBE_TIMEOUT_SEC,
+    "-w",
+    marker .. "%{http_code}",
+    url,
+  }, { text = true })
+  if not ok_run or not proc then
+    return nil, nil, "curl spawn failed"
+  end
+  local res = proc:wait(PROBE_WAIT_MS)
+  if not res or res.code ~= 0 then
+    local err = (res and res.stderr and res.stderr ~= "") and vim.trim(res.stderr) or "unreachable"
+    return nil, nil, err
+  end
+  local out = res.stdout or ""
+  local idx = out:find(marker, 1, true)
+  if not idx then
+    return nil, out, "missing status marker"
+  end
+  local body = out:sub(1, idx - 1)
+  local code = tonumber(out:sub(idx + #marker))
+  return code, body, nil
+end
 
 function M.check()
   local health = vim.health
   health.start("C# Continuous-Learning Coach")
 
-  -- 1. Neovim 0.10.4 baseline APIs
+  -- 1. Neovim version + 0.10.4 baseline APIs
   local v = vim.version()
   local ver_str = string.format("%d.%d.%d", v.major, v.minor, v.patch)
-  if v.major == 0 and v.minor >= 10 or v.major > 0 then
+  if (v.major == 0 and v.minor >= 10) or v.major > 0 then
     health.ok("Neovim version: " .. ver_str)
   else
     health.error("Neovim >= 0.10 required (found " .. ver_str .. ")")
@@ -35,7 +79,7 @@ function M.check()
     end
   end
 
-  -- 2. Rules catalog & mode
+  -- 2. Active Coach mode & rules catalog
   local ok_rules, rules = pcall(require, "coach.rules")
   if ok_rules then
     health.ok(string.format("Rules catalog loaded: %d curated C# rules", rules.count()))
@@ -45,64 +89,119 @@ function M.check()
 
   local ok_ladder, ladder = pcall(require, "coach.ladder")
   if ok_ladder then
-    health.info(string.format("Coach mode: %s | Quiet: %s", ladder.get_mode(), ladder.is_quiet() and "on" or "off"))
+    health.ok(
+      string.format("Active coach mode: %s | Quiet: %s", ladder.get_mode(), ladder.is_quiet() and "on" or "off")
+    )
+  else
+    health.error("Failed to load coach.ladder: " .. tostring(ladder))
   end
 
-  -- 3. Treesitter c_sharp parser
+  -- 3. Treesitter c_sharp parser presence
   local ok_det, detectors = pcall(require, "coach.detectors")
   if ok_det and detectors.has_treesitter_csharp() then
     health.ok("Treesitter c_sharp parser installed")
   else
-    health.warn("Treesitter c_sharp parser not installed (pure-Lua fallback active; run :TSInstall c_sharp for AST detection)")
+    health.warn(
+      "Treesitter c_sharp parser not installed (pure-Lua fallback active; run :TSInstall c_sharp for AST detection)"
+    )
   end
 
-  -- 4. Roslyn LSP
-  local clients = vim.lsp.get_clients()
+  -- 4. Roslyn LSP client attached?
+  local clients = (vim.lsp and vim.lsp.get_clients) and vim.lsp.get_clients() or {}
   local roslyn_found = false
-  for _, c in ipairs(clients or {}) do
-    if (c.name or ""):lower():find("roslyn") or (c.name or ""):lower():find("omnisharp") or (c.name or ""):lower():find("csharp") then
+  for _, c in ipairs(clients) do
+    local lname = (c.name or ""):lower()
+    if lname:find("roslyn") or lname:find("omnisharp") or lname:find("csharp") then
       roslyn_found = true
-      health.ok("C# LSP client attached: " .. c.name)
+      health.ok("Roslyn / C# LSP client attached: " .. c.name)
     end
   end
   if not roslyn_found then
-    health.info("No C# LSP client currently attached (normal when no .cs buffer is open)")
+    health.info("Roslyn C# LSP client: not currently attached (normal when no .cs buffer is open)")
   end
 
-  -- 5. System 1 (Laya) — non-blocking cached status only
+  -- 5. Laya /health (GET only, checks HTTP 200 + status == "ok", reports device/threads)
   local ok_s1, s1 = pcall(require, "utils.system1")
-  if ok_s1 then
-    local st = s1.status()
-    local status_str = st.healthy == true and "healthy"
-      or (st.healthy == false and ("offline: " .. tostring(st.last_error or "unreachable")) or "unprobed (lazy)")
-    health.info(string.format("System 1 (Laya): %s [%s]", st.url, status_str))
+  local laya_url = (ok_s1 and s1.get_url and s1.get_url()) or (vim.env.COACH_LAYA_URL or "http://127.0.0.1:8720")
+  local laya_code, laya_body, laya_err = bounded_http_get(laya_url .. "/health")
+  if laya_code == 200 and laya_body then
+    local ok_j, data = pcall(vim.json.decode, laya_body)
+    if ok_j and type(data) == "table" and data.status == "ok" then
+      health.ok(
+        string.format(
+          "Laya /health (%s): status=%s, device=%s, threads=%s, default_model=%s",
+          laya_url,
+          tostring(data.status),
+          tostring(data.device or "?"),
+          tostring(data.threads or "?"),
+          tostring(data.default_model or "?")
+        )
+      )
+    else
+      health.warn(string.format("Laya /health (%s): HTTP 200 but unexpected payload", laya_url))
+    end
   else
-    health.warn("utils.system1 unavailable: " .. tostring(s1))
+    health.warn(
+      string.format(
+        "Laya /health (%s): offline (%s) — Tier 0/1 local coaching still works",
+        laya_url,
+        tostring(laya_err or ("HTTP " .. tostring(laya_code)))
+      )
+    )
   end
 
-  -- 6. Study Studio endpoint config (Phase 4 ready)
-  local tutor_url = vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"
+  -- 6. Study Studio reachability (COACH_TUTOR_URL, GET only)
+  local tutor_url = (vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"):gsub("/+$", "")
   local has_token = (vim.env.COACH_TUTOR_TOKEN and vim.env.COACH_TUTOR_TOKEN ~= "") and "set" or "unset"
-  health.info(string.format("Study Studio URL: %s (COACH_TUTOR_TOKEN: %s)", tutor_url, has_token))
+  local tutor_code, _, tutor_err = bounded_http_get(tutor_url .. "/")
+  if tutor_code and tutor_code >= 200 and tutor_code < 400 then
+    health.ok(
+      string.format(
+        "Study Studio (%s): reachable (HTTP %d, COACH_TUTOR_TOKEN: %s)",
+        tutor_url,
+        tutor_code,
+        has_token
+      )
+    )
+  else
+    health.warn(
+      string.format(
+        "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
+        tutor_url,
+        tostring(tutor_err or ("HTTP " .. tostring(tutor_code))),
+        has_token
+      )
+    )
+  end
 
-  -- 7. Ledger status
+  -- 7. Ledger size & queue lag
   local ok_led, ledger = pcall(require, "coach.ledger")
   if ok_led then
     local summary = ledger.get_summary(true)
+    local lag = ledger.queue_lag()
     health.ok(
       string.format(
         "Ledger: %s (%d bytes, %d events total, %d nudges / 7d)",
         ledger.get_path(),
-        ledger.file_size_bytes(),
+        lag.total_bytes,
         summary.totals.total_events,
         summary.totals.nudges_7d
+      )
+    )
+    health.info(
+      string.format(
+        "Queue lag: %d unsynced bytes | %d concept_inbox entries | %d pending diff reviews (last sync: %s)",
+        lag.unsynced_bytes,
+        lag.concept_inbox_count,
+        lag.pending_diff_reviews,
+        tostring(lag.last_sync_ts or "never — Phase 4 sync")
       )
     )
   else
     health.error("Failed to load coach.ledger: " .. tostring(ledger))
   end
 
-  -- 8. Daily OpenRouter budget
+  -- 8. Daily OpenRouter spend
   local ok_tr, tracker = pcall(require, "utils.ai-tracker")
   if ok_tr then
     local daily = tracker.get_daily_spend()
@@ -116,6 +215,8 @@ function M.check()
     else
       health.ok(msg)
     end
+  else
+    health.warn("utils.ai-tracker unavailable: " .. tostring(tracker))
   end
 end
 
