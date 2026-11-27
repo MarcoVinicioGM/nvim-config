@@ -1,15 +1,34 @@
 -- coach/ledger.lua
 -- Append-only JSONL event ledger at stdpath("data")/coach/events.jsonl.
--- Strictly metadata-only (no source code, filenames, or class names).
+-- Strictly metadata-only: rule id, level, mode, hashed repo id, timestamps, outcome.
+-- ZERO source code, ZERO code snippets, ZERO file paths beyond a hash.
 -- Features:
 --   * 10 MB rotation (keeps .1 and .2 archives)
 --   * Non-blocking vim.uv fs writes with safe fallback for headless/stubbed tests
---   * Rolling 7-day & 30-day per-rule summaries & self-solve rate
+--   * Rolling 7-day & 30-day per-rule summaries, self-solve rate, and queue lag metrics
 
 local M = {}
 
 local MAX_BYTES = 10 * 1024 * 1024 -- 10 MB
 local SCHEMA_VERSION = 1
+
+M.VALID_EVENT_TYPES = {
+  nudge_shown = true,
+  hint_shown = true,
+  hint_escalated = true, -- Phase 2 compatibility
+  answer_viewed = true,
+  self_explanation = true,
+  resolved_self = true,
+  resolved_guided = true,
+  episode_resolved = true, -- Phase 2 compatibility
+  dismissed_fp = true,
+  episode_dismissed = true, -- Phase 2 compatibility
+  concept_captured = true,
+  diff_review = true,
+  test_failure = true,
+  bypassed_ladder = true,
+  budget_blocked = true,
+}
 
 local state = {
   path_override = nil,
@@ -119,31 +138,57 @@ local function rotate_if_needed(path)
   pcall(uv.fs_rename, path, p1)
 end
 
---- Build a strictly metadata-only EventRecord (PLAN §5.3).
+local function sanitize_curriculum_ref(ref)
+  if type(ref) ~= "table" then
+    return nil
+  end
+  return {
+    book = tonumber(ref.book),
+    chapter = tonumber(ref.chapter),
+  }
+end
+
+--- Build a strictly metadata-only EventRecord (zero code, zero snippets, zero paths).
 function M.build_record(fields)
   fields = fields or {}
-  return {
+  local rec = {
     schema_version = SCHEMA_VERSION,
     event_id = fields.event_id or make_event_id(),
     ts = fields.ts or os.date("!%Y-%m-%dT%H:%M:%SZ"),
     ts_epoch = fields.ts_epoch or os.time(),
     host = fields.host or host_tag(),
     project_hash = fields.project_hash or M.project_hash(fields.project_root),
-    mode = fields.mode or "work",
+    mode = (fields.mode == "study" or fields.mode == "work") and fields.mode or "work",
     event_type = fields.event_type or "nudge_shown",
-    rule_id = fields.rule_id or "UNKNOWN",
-    habit_category = fields.habit_category or "general",
-    curriculum_ref = fields.curriculum_ref,
+    rule_id = tostring(fields.rule_id or "UNKNOWN"):sub(1, 64),
+    habit_category = tostring(fields.habit_category or "general"):sub(1, 32),
+    curriculum_ref = sanitize_curriculum_ref(fields.curriculum_ref),
     blind_spot_match = fields.blind_spot_match == true,
-    level = fields.level or 0,
-    max_level_viewed = fields.max_level_viewed or fields.level or 0,
-    outcome = fields.outcome,
+    level = tonumber(fields.level) or 0,
+    max_level_viewed = tonumber(fields.max_level_viewed) or tonumber(fields.level) or 0,
+    outcome = fields.outcome and tostring(fields.outcome):sub(1, 32) or nil,
     self_explained = fields.self_explained == true,
-    time_to_fix_sec = fields.time_to_fix_sec,
-    bypassed_ladder = fields.bypassed_ladder == true,
-    llm_tier = fields.llm_tier or "none",
-    cost_usd = fields.cost_usd or 0.0,
+    time_to_fix_sec = tonumber(fields.time_to_fix_sec),
+    bypassed_ladder = fields.bypassed_ladder == true or fields.event_type == "bypassed_ladder",
+    llm_tier = tostring(fields.llm_tier or "none"):sub(1, 16),
+    cost_usd = tonumber(fields.cost_usd) or 0.0,
   }
+  if fields.cached ~= nil then
+    rec.cached = fields.cached == true
+  end
+  if fields.hunk_count ~= nil then
+    rec.hunk_count = tonumber(fields.hunk_count)
+  end
+  if fields.finding_count ~= nil then
+    rec.finding_count = tonumber(fields.finding_count)
+  end
+  if fields.failure_streak ~= nil then
+    rec.failure_streak = tonumber(fields.failure_streak)
+  end
+  if fields.unlocked ~= nil then
+    rec.unlocked = fields.unlocked == true
+  end
+  return rec
 end
 
 --- Append an event asynchronously via vim.uv (falls back gracefully if uv unavailable).
@@ -198,7 +243,7 @@ function M.record(fields, cb)
   return rec
 end
 
---- Read all events from disk (up to max_lines tail if specified).
+--- Read all events from disk (up to limit tail if specified).
 function M.read_events(limit)
   local path = M.get_path()
   local f = io.open(path, "r")
@@ -262,11 +307,17 @@ function M.get_summary(force_refresh)
     total_events = #events,
     nudges_7d = 0,
     nudges_30d = 0,
+    hints_shown_7d = 0,
+    answers_viewed_7d = 0,
     resolved_self_7d = 0,
     resolved_guided_7d = 0,
     needed_answer_7d = 0,
     dismissed_fp_7d = 0,
     bypasses_7d = 0,
+    concepts_7d = 0,
+    diff_reviews_7d = 0,
+    test_failures_7d = 0,
+    budget_blocked_7d = 0,
     self_solve_pct_7d = 0,
   }
 
@@ -305,26 +356,42 @@ function M.get_summary(force_refresh)
     end
 
     if t >= cutoff_7d then
-      if ev.event_type == "nudge_shown" then
+      local et = ev.event_type
+      if et == "nudge_shown" then
         r.count_7d = r.count_7d + 1
         totals.nudges_7d = totals.nudges_7d + 1
+      elseif et == "hint_shown" or et == "hint_escalated" then
+        totals.hints_shown_7d = totals.hints_shown_7d + 1
+      elseif et == "answer_viewed" then
+        totals.answers_viewed_7d = totals.answers_viewed_7d + 1
+      elseif et == "concept_captured" then
+        totals.concepts_7d = totals.concepts_7d + 1
+      elseif et == "diff_review" then
+        totals.diff_reviews_7d = totals.diff_reviews_7d + 1
+      elseif et == "test_failure" then
+        totals.test_failures_7d = totals.test_failures_7d + 1
+      elseif et == "budget_blocked" then
+        totals.budget_blocked_7d = totals.budget_blocked_7d + 1
       end
-      if ev.bypassed_ladder then
+
+      if ev.bypassed_ladder or et == "bypassed_ladder" then
         totals.bypasses_7d = totals.bypasses_7d + 1
       end
-      if ev.outcome == "resolved_self" then
+
+      local outcome = ev.outcome
+      if outcome == "resolved_self" or et == "resolved_self" then
         r.resolved_self = r.resolved_self + 1
         totals.resolved_self_7d = totals.resolved_self_7d + 1
-      elseif ev.outcome == "resolved_guided" then
+      elseif outcome == "resolved_guided" or et == "resolved_guided" then
         r.resolved_guided = r.resolved_guided + 1
         totals.resolved_guided_7d = totals.resolved_guided_7d + 1
-      elseif ev.outcome == "needed_answer" then
+      elseif outcome == "needed_answer" then
         r.needed_answer = r.needed_answer + 1
         totals.needed_answer_7d = totals.needed_answer_7d + 1
-      elseif ev.outcome == "dismissed_fp" then
+      elseif outcome == "dismissed_fp" or et == "dismissed_fp" then
         r.dismissed_fp = r.dismissed_fp + 1
         totals.dismissed_fp_7d = totals.dismissed_fp_7d + 1
-      elseif ev.outcome == "dismissed_known" then
+      elseif outcome == "dismissed_known" then
         r.dismissed_known = r.dismissed_known + 1
       end
     end
@@ -359,13 +426,68 @@ function M.get_summary(force_refresh)
   return state.summary_cache
 end
 
-function M.file_size_bytes()
+function M.file_size_bytes(path)
+  local target = path or M.get_path()
   local uv = vim and vim.uv
   if uv and uv.fs_stat then
-    local stat = uv.fs_stat(M.get_path())
+    local stat = uv.fs_stat(target)
     return stat and stat.size or 0
   end
-  return 0
+  local f = io.open(target, "rb")
+  if not f then
+    return 0
+  end
+  local size = f:seek("end") or 0
+  f:close()
+  return size
+end
+
+local function count_jsonl_lines(path)
+  local f = io.open(path, "r")
+  if not f then
+    return 0
+  end
+  local n = 0
+  for line in f:lines() do
+    if line ~= "" then
+      n = n + 1
+    end
+  end
+  f:close()
+  return n
+end
+
+--- Compute local spool queue lag against sync-state.json (consumed by Phase 4 bridge).
+function M.queue_lag()
+  local dir = M.get_dir()
+  local total_bytes = M.file_size_bytes()
+  local synced_bytes = 0
+  local last_sync_ts = nil
+
+  local sync_path = join_path(dir, "sync-state.json")
+  local f = io.open(sync_path, "r")
+  if f then
+    local content = f:read("*a")
+    f:close()
+    local ok, data = json_decode(content)
+    if ok and type(data) == "table" then
+      synced_bytes = tonumber(data.byte_offset) or 0
+      last_sync_ts = data.last_sync_ts
+    end
+  end
+
+  local unsynced_bytes = math.max(0, total_bytes - synced_bytes)
+  local concept_inbox_count = count_jsonl_lines(join_path(dir, "concept_inbox.jsonl"))
+  local pending_diff_reviews = count_jsonl_lines(join_path(dir, "pending_diff_reviews.jsonl"))
+
+  return {
+    total_bytes = total_bytes,
+    synced_bytes = synced_bytes,
+    unsynced_bytes = unsynced_bytes,
+    last_sync_ts = last_sync_ts,
+    concept_inbox_count = concept_inbox_count,
+    pending_diff_reviews = pending_diff_reviews,
+  }
 end
 
 return M

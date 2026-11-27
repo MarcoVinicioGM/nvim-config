@@ -1,17 +1,19 @@
 -- coach/ladder.lua
 -- Socratic ladder state machine (L0-L5), anti-annoyance governor,
--- dismiss-and-memorize persistence, and automatic buffer-fix verifier.
+-- dismiss-and-memorize persistence, automatic buffer-fix verifier,
+-- Tier 2 Laya noise-gate & self-explanation grading, and Tier 3 L4/L5
+-- OpenRouter escalation with 30-day disk cache.
 --
--- Mode policy (Decision 3):
---   * study: caps ladder at L3 and refuses L4/L5 full solutions (SOUL.md:65-67).
---   * work:  allows L4/L5 after confirmation and supports <leader>aE escape hatch.
+-- Mode policy (PLAN §3):
+--   * study: refuses L5 ("refused_study_mode") and caps at L3 unless rule.allow_skeleton == true.
+--   * work:  allows L4/L5 after explicit in-float confirmation; supports <leader>aE escape hatch.
 
 local M = {}
 
 local rules = require("coach.rules")
 local ledger = require("coach.ledger")
 
--- ==================== CONSTANTS (Decision 6 & §3.5) ====================
+-- ==================== CONSTANTS (PLAN §3.5) ====================
 local PER_RULE_COOLDOWN_SEC = 20 * 60 -- 20 min per (file_hash, rule_id)
 local GLOBAL_HOUR_CAP = 12 -- max 12 proactive nudges per rolling hour
 local MAX_PER_SAVE = 3 -- max 3 distinct findings per save
@@ -19,6 +21,8 @@ local BADGE_PULSE_COOLDOWN_SEC = 5 * 60 -- max 1 badge pulse per 5 min
 local THRASH_WINDOW_SEC = 30 -- rapid save thrash window
 local THRASH_MAX_SAVES = 3 -- >3 saves in 30s suppresses nudges
 local EPISODE_TTL_SEC = 15 * 60 -- auto-verify fix window
+local HINT_CACHE_TTL_SEC = 30 * 86400 -- 30-day L4/L5 disk cache
+local LAYA_TIMEOUT_MS = 1500 -- hard timeout per C4 (~340ms measured CPU latency)
 
 local STATE_BY_LEVEL = {
   [0] = "L0_SIGNAL",
@@ -30,7 +34,7 @@ local STATE_BY_LEVEL = {
 }
 
 local STUDY_REFUSAL_MSG =
-  "Study-lab guard active (SOUL.md): full code solutions are disabled in study mode. Use [d] for the official Microsoft Learn doc, or run :CoachMode work if this is non-study code."
+  "Study-lab guard active (SOUL.md): full code solutions are disabled in study mode. Use [d] for the official Microsoft Learn doc, run <leader>md for staged diff review, or run :CoachMode work if this is non-study code."
 
 -- ==================== STATE ====================
 local state = {
@@ -45,6 +49,7 @@ local state = {
   dismissed_occurrences = {}, -- ["file_hash:anchor:rule_id"] = true
   muted_rules = nil, -- lazy loaded from stdpath("data")/coach/muted-rules.json
   repo_ignores_cache = {}, -- [root] = { [rule_id] = true }
+  cache_dir_override = nil,
   seq = 0,
 }
 
@@ -58,6 +63,18 @@ end
 local function muted_rules_path()
   local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("data")) or "."
   return join_path(base, "coach", "muted-rules.json")
+end
+
+function M.get_cache_dir()
+  if state.cache_dir_override then
+    return state.cache_dir_override
+  end
+  local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("cache")) or "."
+  return join_path(base, "coach", "hints")
+end
+
+function M.set_cache_dir(dir)
+  state.cache_dir_override = dir
 end
 
 local function load_json_file(path)
@@ -195,7 +212,7 @@ function M.new_episode(opts)
     bufnr = opts.bufnr or 0,
     file_hash = opts.file_hash or "buf0",
     project_root = opts.project_root,
-    anchor = opts.anchor or (opts.rule_id .. ":" .. tostring(opts.lnum or 0)),
+    anchor = opts.anchor or ((opts.rule_id or "UNKNOWN") .. ":" .. tostring(opts.lnum or 0)),
     rule_id = opts.rule_id or "UNKNOWN",
     habit_category = (rule and rule.habit) or opts.habit_category or "general",
     curriculum_ref = rule and rule.curriculum_ref or nil,
@@ -215,15 +232,13 @@ function M.new_episode(opts)
     self_explained = false,
     bypassed_ladder = false,
     attempts = 0,
+    l4_text = nil,
+    l5_text = nil,
   }
 end
 
---- Escalate an episode to target_level (0..5).
---- Returns:
----   "refused_study_mode", msg  -- when mode == "study" and target_level >= 4
----   "invalid_level", msg       -- when target_level out of range
----   "allowed", nil             -- transition succeeded
-function M.escalate(ep, target_level, opts)
+--- Check whether escalating ep to lvl is permitted under study/work mode rules.
+function M.check_escalation_policy(ep, target_level, opts)
   opts = opts or {}
   if type(ep) ~= "table" then
     return "invalid_episode", "Episode table required"
@@ -234,9 +249,35 @@ function M.escalate(ep, target_level, opts)
   end
 
   local mode = opts.mode or ep.mode or M.get_mode()
-  if mode == "study" and lvl >= 4 then
-    return "refused_study_mode", STUDY_REFUSAL_MSG
+  if mode == "study" then
+    if lvl >= 5 then
+      return "refused_study_mode", STUDY_REFUSAL_MSG
+    end
+    if lvl == 4 then
+      local rule = opts.rule or rules.get(ep.rule_id)
+      if not (rule and rule.allow_skeleton == true) then
+        return "refused_study_mode", STUDY_REFUSAL_MSG
+      end
+    end
   end
+
+  return "allowed", nil
+end
+
+--- Escalate an episode to target_level (0..5).
+--- Returns:
+---   "refused_study_mode", msg  -- study mode refuses L5, and L4 unless rule.allow_skeleton == true
+---   "invalid_level", msg       -- when target_level out of range
+---   "allowed", nil             -- transition succeeded
+function M.escalate(ep, target_level, opts)
+  opts = opts or {}
+  local status, err_msg = M.check_escalation_policy(ep, target_level, opts)
+  if status ~= "allowed" then
+    return status, err_msg
+  end
+
+  local lvl = tonumber(target_level)
+  local mode = opts.mode or ep.mode or M.get_mode()
 
   ep.level = lvl
   if lvl > (ep.max_level_viewed or 0) then
@@ -244,10 +285,11 @@ function M.escalate(ep, target_level, opts)
   end
   ep.state = STATE_BY_LEVEL[lvl] or ep.state
 
-  if opts.record_ledger ~= false then
+  if opts.record_ledger ~= false and lvl >= 1 then
+    local event_type = (lvl >= 5) and "answer_viewed" or "hint_shown"
     pcall(ledger.record, {
       mode = mode,
-      event_type = "hint_escalated",
+      event_type = event_type,
       rule_id = ep.rule_id,
       habit_category = ep.habit_category,
       curriculum_ref = ep.curriculum_ref,
@@ -255,6 +297,9 @@ function M.escalate(ep, target_level, opts)
       level = ep.level,
       max_level_viewed = ep.max_level_viewed,
       bypassed_ladder = ep.bypassed_ladder,
+      llm_tier = opts.llm_tier or "none",
+      cost_usd = opts.cost_usd or 0.0,
+      cached = opts.cached,
       project_root = ep.project_root,
     })
   end
@@ -262,7 +307,334 @@ function M.escalate(ep, target_level, opts)
   return "allowed", nil
 end
 
-function M.record_self_explanation(ep, passed)
+-- ==================== L4/L5 DISK CACHE (30-DAY) ====================
+
+function M.normalize_code(snippet)
+  if type(snippet) ~= "string" then
+    return ""
+  end
+  local s = snippet:gsub("\r\n", "\n")
+  s = s:gsub("//[^\n]*", "")
+  s = s:gsub("%s+", " ")
+  s = s:gsub("^%s+", ""):gsub("%s+$", "")
+  return s
+end
+
+function M.cache_key(rule_id, level, code_snippet)
+  local normalized = M.normalize_code(code_snippet)
+  local raw = tostring(rule_id or "UNKNOWN") .. "|" .. tostring(level) .. "|" .. normalized
+  local digest
+  if vim and vim.fn and vim.fn.sha256 then
+    local ok, h = pcall(vim.fn.sha256, raw)
+    if ok and type(h) == "string" then
+      digest = h:sub(1, 16)
+    end
+  end
+  if not digest then
+    local hash = 5381
+    for i = 1, #raw do
+      hash = ((hash * 33) + raw:byte(i)) % 4294967296
+    end
+    digest = string.format("%08x", hash)
+  end
+  local safe_rule = tostring(rule_id or "UNKNOWN"):gsub("[^%w_%-]", "_")
+  return string.format("%s_L%d_%s", safe_rule, tonumber(level) or 4, digest)
+end
+
+function M.cache_get(rule_id, level, code_snippet, now)
+  now = now or os.time()
+  local key = M.cache_key(rule_id, level, code_snippet)
+  local path = join_path(M.get_cache_dir(), key .. ".json")
+  local entry = load_json_file(path)
+  if not entry or type(entry.text) ~= "string" or entry.text == "" then
+    return nil
+  end
+  local age = now - (tonumber(entry.created_at) or 0)
+  if age > HINT_CACHE_TTL_SEC then
+    return nil
+  end
+  return entry
+end
+
+function M.cache_set(rule_id, level, code_snippet, text, model, now)
+  now = now or os.time()
+  local key = M.cache_key(rule_id, level, code_snippet)
+  local path = join_path(M.get_cache_dir(), key .. ".json")
+  return save_json_file(path, {
+    key = key,
+    rule_id = rule_id,
+    level = level,
+    model = model or "flash",
+    created_at = now,
+    text = text,
+  })
+end
+
+-- ==================== TIER 3: L4/L5 OPENROUTER ESCALATION ====================
+
+function M.build_escalation_prompt(ep, level, code_snippet)
+  local rule = rules.get(ep.rule_id) or {}
+  local rubric = rule.mechanism_rubric or "Explain the concrete CLR/.NET mechanism clearly."
+  local doc_url = rule.doc_url or "https://learn.microsoft.com/en-us/dotnet/csharp/"
+  local snippet = (code_snippet and code_snippet ~= "") and code_snippet or "(code snippet unavailable)"
+
+  local system_prompt = table.concat({
+    "You are a direct, mechanism-first C#/.NET coach.",
+    "Never preach extracting unnecessary interfaces (concrete business objects are preferred; mention interfaces only where BCL requires them like IDisposable or IEnumerable<T>).",
+    "Be concise, technical, and avoid patronizing filler.",
+  }, " ")
+
+  if level == 4 then
+    local user_prompt = table.concat({
+      string.format("Task: Generate a Level 4 GUIDED SKELETON for rule %s (%s).", ep.rule_id, rule.title or ep.rule_id),
+      "Strict rules:",
+      "- Return a minimal 3-5 line structural sketch referencing the learner's actual variable/method names.",
+      "- Leave `<placeholder>` gaps for the learner to fill in — NEVER output a complete copy-paste solution.",
+      "- Add 1 concise sentence tying back to the CLR mechanism: " .. rubric,
+      "- Reference official doc: " .. doc_url,
+      "",
+      "Code context:",
+      "```csharp",
+      snippet,
+      "```",
+    }, "\n")
+    return system_prompt, user_prompt
+  end
+
+  local user_prompt = table.concat({
+    string.format("Task: Generate a Level 5 WORKED ANSWER + MICRO-REFLECTION for rule %s (%s).", ep.rule_id, rule.title or ep.rule_id),
+    "Strict rules:",
+    "- Show the minimal idiomatic C# fix in ONE fenced ```csharp code block.",
+    "- Follow with 1-2 sentences explaining the exact CLR/compiler mechanism: " .. rubric,
+    "- End with a single 1-line reflection question checking whether the learner understands why the fix works.",
+    "- Reference official doc: " .. doc_url,
+    "",
+    "Code context:",
+    "```csharp",
+    snippet,
+    "```",
+  }, "\n")
+  return system_prompt, user_prompt
+end
+
+--- Explicitly fetch L4 (skeleton) or L5 (full answer) via 30-day cache or OpenRouter (config.ai).
+--- Never fires automatically — must only be called from an explicit user action/confirmation.
+--- cb(result_table_or_nil, err_code_or_nil, err_msg_or_nil)
+function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
+  opts = opts or {}
+  local policy, policy_msg = M.check_escalation_policy(ep, target_level, opts)
+  if policy ~= "allowed" then
+    cb(nil, policy, policy_msg)
+    return
+  end
+
+  local lvl = tonumber(target_level)
+  if lvl ~= 4 and lvl ~= 5 then
+    cb(nil, "invalid_level", "fetch_escalation only handles L4 and L5")
+    return
+  end
+
+  -- 1. Free 30-day disk cache hit
+  local cached = M.cache_get(ep.rule_id, lvl, code_snippet)
+  if cached then
+    if lvl == 4 then
+      ep.l4_text = cached.text
+    else
+      ep.l5_text = cached.text
+    end
+    M.escalate(ep, lvl, {
+      mode = opts.mode or ep.mode or M.get_mode(),
+      llm_tier = "none",
+      cost_usd = 0.0,
+      cached = true,
+    })
+    cb({ text = cached.text, cached = true, level = lvl, cost_usd = 0.0 }, nil, nil)
+    return
+  end
+
+  -- 2. Enforce daily OpenRouter budget before dispatch (C5)
+  local ok_tr, tracker = pcall(require, "utils.ai-tracker")
+  if ok_tr and tracker.check_budget then
+    local allowed, _, budget_msg = tracker.check_budget()
+    if not allowed then
+      pcall(ledger.record, {
+        mode = opts.mode or ep.mode or M.get_mode(),
+        event_type = "budget_blocked",
+        rule_id = ep.rule_id,
+        habit_category = ep.habit_category,
+        curriculum_ref = ep.curriculum_ref,
+        blind_spot_match = ep.blind_spot_match,
+        level = lvl,
+        max_level_viewed = ep.max_level_viewed,
+        llm_tier = "flash",
+        project_root = ep.project_root,
+      })
+      cb(nil, "budget_blocked", budget_msg)
+      return
+    end
+  end
+
+  local ok_ai, ai = pcall(require, "config.ai")
+  if not ok_ai or not ai.call_ai then
+    cb(nil, "ai_unavailable", "config.ai is unavailable")
+    return
+  end
+
+  local system_prompt, user_prompt = M.build_escalation_prompt(ep, lvl, code_snippet)
+  local model_tier = opts.model or "flash"
+
+  ai.call_ai({
+    model = model_tier,
+    system = system_prompt,
+    prompt = user_prompt,
+    temperature = 0.2,
+    max_tokens = 900,
+    stream = opts.stream ~= false,
+    on_delta = opts.on_delta,
+    operation = string.format("Coach %s L%d", ep.rule_id, lvl),
+    show_notification = false,
+    callback = function(data, err, usage)
+      if err or not data or not data.text then
+        if type(err) == "string" and err:find("hard budget", 1, true) then
+          pcall(ledger.record, {
+            mode = opts.mode or ep.mode or M.get_mode(),
+            event_type = "budget_blocked",
+            rule_id = ep.rule_id,
+            habit_category = ep.habit_category,
+            curriculum_ref = ep.curriculum_ref,
+            blind_spot_match = ep.blind_spot_match,
+            level = lvl,
+            max_level_viewed = ep.max_level_viewed,
+            llm_tier = model_tier,
+            project_root = ep.project_root,
+          })
+          cb(nil, "budget_blocked", err)
+          return
+        end
+        cb(nil, "ai_error", tostring(err or "OpenRouter request failed"))
+        return
+      end
+
+      M.cache_set(ep.rule_id, lvl, code_snippet, data.text, model_tier)
+      if lvl == 4 then
+        ep.l4_text = data.text
+      else
+        ep.l5_text = data.text
+      end
+
+      local cost = (usage and tonumber(usage.cost)) or 0.0
+      M.escalate(ep, lvl, {
+        mode = opts.mode or ep.mode or M.get_mode(),
+        llm_tier = model_tier,
+        cost_usd = cost,
+        cached = false,
+      })
+
+      cb({
+        text = data.text,
+        cached = false,
+        level = lvl,
+        cost_usd = cost,
+        usage = usage,
+      }, nil, nil)
+    end,
+  })
+end
+
+-- ==================== TIER 2: LAYA NOISE GATE & SELF-EXPLANATION ====================
+
+--- Async Tier 2 Laya noise gate (C4: never sync/keystroke; debounced >=800ms or explicit).
+--- Degrades to "nudge" (Tier 0/1 heuristic) if Laya is offline, times out (>1500ms), or low confidence.
+function M.triage_finding_laya(finding, code_snippet, cb)
+  local ok_s1, s1 = pcall(require, "utils.system1")
+  if not ok_s1 or not s1.decide then
+    cb({ decision = "nudge", source = "fallback" })
+    return
+  end
+
+  local snippet = (code_snippet or finding.message or ""):sub(1, 600)
+  s1.decide({
+    question = "Is this C# code a real habit opportunity worth nudging on, or incomplete WIP scaffolding that should stay silent?",
+    options = { "nudge", "stay_silent" },
+    state = string.format("Rule: %s\nMessage: %s\nCode:\n%s", finding.rule_id or "", finding.message or "", snippet),
+    task = "choice",
+    timeout_ms = LAYA_TIMEOUT_MS,
+  }, function(res, err)
+    if not res or err then
+      cb({ decision = "nudge", source = "fallback", error = err })
+      return
+    end
+    local label = tostring(res.label or "nudge")
+    local conf = tonumber(res.confidence) or 0
+    if label == "stay_silent" and conf >= 0.65 then
+      cb({
+        decision = "stay_silent",
+        confidence = conf,
+        latency_ms = res.latency_ms,
+        escalate = res.escalate,
+        source = "laya",
+      })
+    else
+      cb({
+        decision = "nudge",
+        confidence = conf,
+        latency_ms = res.latency_ms,
+        escalate = res.escalate,
+        source = "laya",
+      })
+    end
+  end)
+end
+
+--- Async Tier 2 Laya grader for explicit `[a]` self-explanation submissions.
+--- Returns { verdict = "got_it"|"partial"|"guessing"|nil, confidence, latency_ms, source = "laya"|"offline" }.
+function M.grade_explanation(ep, answer_text, cb)
+  local rule = rules.get(ep.rule_id) or {}
+  local rubric = rule.mechanism_rubric or "Verify against the official Microsoft Learn documentation."
+
+  local ok_s1, s1 = pcall(require, "utils.system1")
+  if not ok_s1 or not s1.decide then
+    cb({ verdict = nil, source = "offline", rubric = rubric })
+    return
+  end
+
+  s1.decide({
+    question = "Compare the learner's explanation to the canonical C# mechanism rubric. Did they explain the mechanism accurately (got_it), partially (partial), or guess (guessing)?",
+    options = { "got_it", "partial", "guessing" },
+    state = string.format(
+      "Rule: %s (%s)\nCanonical rubric: %s\nLearner explanation: %s",
+      ep.rule_id or "",
+      rule.title or "",
+      rubric,
+      tostring(answer_text or ""):sub(1, 500)
+    ),
+    task = "choice",
+    timeout_ms = LAYA_TIMEOUT_MS,
+  }, function(res, err)
+    if not res or err then
+      cb({ verdict = nil, source = "offline", rubric = rubric, error = err })
+      return
+    end
+    local label = tostring(res.label or "")
+    if label ~= "got_it" and label ~= "partial" and label ~= "guessing" then
+      cb({ verdict = nil, source = "offline", rubric = rubric })
+      return
+    end
+    local passed = (label == "got_it")
+    M.record_self_explanation(ep, passed, "laya")
+    cb({
+      verdict = label,
+      passed = passed,
+      confidence = tonumber(res.confidence) or 0,
+      latency_ms = res.latency_ms,
+      escalate = res.escalate,
+      source = "laya",
+      rubric = rubric,
+    })
+  end)
+end
+
+function M.record_self_explanation(ep, passed, llm_tier)
   ep.attempts = (ep.attempts or 0) + 1
   if passed then
     ep.self_explained = true
@@ -277,6 +649,7 @@ function M.record_self_explanation(ep, passed)
     level = ep.level,
     max_level_viewed = ep.max_level_viewed,
     self_explained = passed == true,
+    llm_tier = llm_tier or "none",
     project_root = ep.project_root,
   })
   return ep.self_explained
@@ -289,6 +662,7 @@ function M.dismiss(ep, scope, reason)
   scope = scope or "occurrence"
   reason = reason or "known"
   local outcome = (reason == "fp") and "dismissed_fp" or "dismissed_known"
+  local event_type = (reason == "fp") and "dismissed_fp" or "episode_dismissed"
 
   if scope == "occurrence" then
     local key = ep.file_hash .. ":" .. ep.anchor .. ":" .. ep.rule_id
@@ -320,7 +694,7 @@ function M.dismiss(ep, scope, reason)
 
   pcall(ledger.record, {
     mode = ep.mode or M.get_mode(),
-    event_type = "episode_dismissed",
+    event_type = event_type,
     rule_id = ep.rule_id,
     habit_category = ep.habit_category,
     curriculum_ref = ep.curriculum_ref,
@@ -368,7 +742,6 @@ function M.should_suppress_environment(bufnr, now)
     return true, "quiet_mode"
   end
 
-  -- Suppress in insert / replace / visual / command-line modes
   if vim and vim.fn and vim.fn.mode then
     local ok_m, mode = pcall(vim.fn.mode)
     if ok_m and type(mode) == "string" and mode:match("^[iRvV\22c]") then
@@ -376,7 +749,6 @@ function M.should_suppress_environment(bufnr, now)
     end
   end
 
-  -- Suppress during active DAP debug session
   if package.loaded.dap then
     local ok_d, session = pcall(function()
       return require("dap").session()
@@ -386,7 +758,6 @@ function M.should_suppress_environment(bufnr, now)
     end
   end
 
-  -- Suppress in terminal buffers
   if vim and vim.api and bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     local ok_bt, bt = pcall(function()
       return vim.bo[bufnr].buftype
@@ -396,7 +767,6 @@ function M.should_suppress_environment(bufnr, now)
     end
   end
 
-  -- Suppress on rapid-thrash buffers
   if bufnr and M.is_thrashing(bufnr, now) then
     return true, "rapid_thrash"
   end
@@ -457,7 +827,6 @@ function M.process_findings(bufnr, findings, ctx)
     return state.active_episodes[bufnr] or {}, resolved, reason
   end
 
-  -- Keep existing active episodes that are still present in findings
   local existing_by_key = {}
   local still_active = {}
   for _, ep in ipairs(state.active_episodes[bufnr] or {}) do
@@ -466,7 +835,6 @@ function M.process_findings(bufnr, findings, ctx)
     table.insert(still_active, ep)
   end
 
-  -- Rank candidate new findings: blind_spot > severity_rank > in_hunk
   local candidates = {}
   for _, f in ipairs(findings or {}) do
     local key = f.rule_id .. ":" .. f.anchor
@@ -549,6 +917,21 @@ function M.process_findings(bufnr, findings, ctx)
   return still_active, resolved, nil
 end
 
+--- Remove an active episode suppressed retroactively by async Tier 2 Laya noise gate.
+function M.suppress_episode(bufnr, episode_id)
+  local list = state.active_episodes[bufnr]
+  if not list then
+    return false
+  end
+  for i = #list, 1, -1 do
+    if list[i].id == episode_id and (list[i].max_level_viewed or 0) == 0 then
+      table.remove(list, i)
+      return true
+    end
+  end
+  return false
+end
+
 -- ==================== AUTO-VERIFY FIX ON SAVE ====================
 
 function M.verify_fixes(bufnr, current_findings, now)
@@ -583,7 +966,6 @@ function M.verify_fixes(bufnr, current_findings, now)
 
     local match = exact or nearby
     if match then
-      -- Update line position in case user inserted lines above
       ep.lnum = match.lnum
       ep.col = match.col
       ep.end_lnum = match.end_lnum
@@ -592,21 +974,24 @@ function M.verify_fixes(bufnr, current_findings, now)
     else
       local age = now - (ep.created_at or now)
       if age <= EPISODE_TTL_SEC then
-        local outcome
+        local outcome, event_type
         if ep.bypassed_ladder or (ep.max_level_viewed or 0) >= 5 then
           outcome = "needed_answer"
+          event_type = "episode_resolved"
           ep.state = "NEEDED_ANSWER"
         elseif (ep.max_level_viewed or 0) == 4 then
           outcome = "resolved_guided"
+          event_type = "resolved_guided"
           ep.state = "RESOLVED_GUIDED"
         else
           outcome = "resolved_self"
+          event_type = "resolved_self"
           ep.state = "RESOLVED_SELF"
         end
 
         pcall(ledger.record, {
           mode = ep.mode or M.get_mode(),
-          event_type = "episode_resolved",
+          event_type = event_type,
           rule_id = ep.rule_id,
           habit_category = ep.habit_category,
           curriculum_ref = ep.curriculum_ref,
@@ -647,6 +1032,25 @@ function M.find_episode_near(bufnr, lnum)
   return best
 end
 
+--- Return an active episode covering (or within `tolerance` lines of) the cursor line.
+--- Used by the Socratic guard on <leader>ae / <leader>aw.
+function M.find_episode_at(bufnr, lnum, tolerance)
+  tolerance = tolerance or 1
+  local eps = state.active_episodes[bufnr] or {}
+  local best, best_dist = nil, math.huge
+  for _, ep in ipairs(eps) do
+    local s = ep.lnum or 0
+    local e = ep.end_lnum or s
+    if lnum >= (s - tolerance) and lnum <= (e + tolerance) then
+      local dist = math.abs(s - lnum)
+      if dist < best_dist then
+        best, best_dist = ep, dist
+      end
+    end
+  end
+  return best
+end
+
 function M.clear_buffer(bufnr)
   state.active_episodes[bufnr] = nil
   state.save_timestamps[bufnr] = nil
@@ -664,6 +1068,7 @@ function M.reset_state_for_tests()
   state.dismissed_occurrences = {}
   state.muted_rules = {}
   state.repo_ignores_cache = {}
+  state.cache_dir_override = nil
 end
 
 return M
