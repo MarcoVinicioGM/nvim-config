@@ -1,0 +1,371 @@
+-- coach/ledger.lua
+-- Append-only JSONL event ledger at stdpath("data")/coach/events.jsonl.
+-- Strictly metadata-only (no source code, filenames, or class names).
+-- Features:
+--   * 10 MB rotation (keeps .1 and .2 archives)
+--   * Non-blocking vim.uv fs writes with safe fallback for headless/stubbed tests
+--   * Rolling 7-day & 30-day per-rule summaries & self-solve rate
+
+local M = {}
+
+local MAX_BYTES = 10 * 1024 * 1024 -- 10 MB
+local SCHEMA_VERSION = 1
+
+local state = {
+  path_override = nil,
+  seq = 0,
+  summary_cache = nil,
+}
+
+local function join_path(...)
+  if vim and vim.fs and vim.fs.joinpath then
+    return vim.fs.joinpath(...)
+  end
+  return table.concat({ ... }, "/")
+end
+
+function M.get_dir()
+  if state.path_override then
+    return (state.path_override:match("^(.*)[/\\][^/\\]+$") or ".")
+  end
+  local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("data")) or "."
+  return join_path(base, "coach")
+end
+
+function M.get_path()
+  if state.path_override then
+    return state.path_override
+  end
+  return join_path(M.get_dir(), "events.jsonl")
+end
+
+function M.set_path(path)
+  state.path_override = path
+  state.summary_cache = nil
+end
+
+function M.project_hash(root)
+  local input = root or (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd()) or "unknown"
+  if vim and vim.fn and vim.fn.sha256 then
+    local ok, h = pcall(vim.fn.sha256, input)
+    if ok and type(h) == "string" then
+      return h:sub(1, 12)
+    end
+  end
+  local hash = 5381
+  for i = 1, #input do
+    hash = ((hash * 33) + input:byte(i)) % 4294967296
+  end
+  return string.format("%012x", hash)
+end
+
+local function make_event_id()
+  state.seq = state.seq + 1
+  local now = os.time()
+  local rand = math.random(100000, 999999)
+  return string.format("ev-%d-%d-%d", now, state.seq, rand)
+end
+
+local function host_tag()
+  if vim and vim.fn and vim.fn.has then
+    if vim.fn.has("win32") == 1 then
+      return "windows"
+    elseif vim.fn.has("macunix") == 1 then
+      return "macos"
+    end
+  end
+  return "linux"
+end
+
+local function json_encode(tbl)
+  if vim and vim.json and vim.json.encode then
+    return pcall(vim.json.encode, tbl)
+  end
+  if vim and vim.fn and vim.fn.json_encode then
+    return pcall(vim.fn.json_encode, tbl)
+  end
+  return false, "no json encoder"
+end
+
+local function json_decode(str)
+  if vim and vim.json and vim.json.decode then
+    return pcall(vim.json.decode, str)
+  end
+  if vim and vim.fn and vim.fn.json_decode then
+    return pcall(vim.fn.json_decode, str)
+  end
+  return false, "no json decoder"
+end
+
+local function ensure_dir(dir)
+  if vim and vim.fn and vim.fn.mkdir then
+    pcall(vim.fn.mkdir, dir, "p")
+  end
+end
+
+local function rotate_if_needed(path)
+  local uv = vim and vim.uv
+  if not uv or not uv.fs_stat then
+    return
+  end
+  local stat = uv.fs_stat(path)
+  if not stat or (stat.size or 0) < MAX_BYTES then
+    return
+  end
+  local p1 = path .. ".1"
+  local p2 = path .. ".2"
+  pcall(uv.fs_unlink, p2)
+  pcall(uv.fs_rename, p1, p2)
+  pcall(uv.fs_rename, path, p1)
+end
+
+--- Build a strictly metadata-only EventRecord (PLAN §5.3).
+function M.build_record(fields)
+  fields = fields or {}
+  return {
+    schema_version = SCHEMA_VERSION,
+    event_id = fields.event_id or make_event_id(),
+    ts = fields.ts or os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    ts_epoch = fields.ts_epoch or os.time(),
+    host = fields.host or host_tag(),
+    project_hash = fields.project_hash or M.project_hash(fields.project_root),
+    mode = fields.mode or "work",
+    event_type = fields.event_type or "nudge_shown",
+    rule_id = fields.rule_id or "UNKNOWN",
+    habit_category = fields.habit_category or "general",
+    curriculum_ref = fields.curriculum_ref,
+    blind_spot_match = fields.blind_spot_match == true,
+    level = fields.level or 0,
+    max_level_viewed = fields.max_level_viewed or fields.level or 0,
+    outcome = fields.outcome,
+    self_explained = fields.self_explained == true,
+    time_to_fix_sec = fields.time_to_fix_sec,
+    bypassed_ladder = fields.bypassed_ladder == true,
+    llm_tier = fields.llm_tier or "none",
+    cost_usd = fields.cost_usd or 0.0,
+  }
+end
+
+--- Append an event asynchronously via vim.uv (falls back gracefully if uv unavailable).
+function M.record(fields, cb)
+  local rec = M.build_record(fields)
+  local ok_enc, line = json_encode(rec)
+  if not ok_enc then
+    if cb then
+      cb(false, line)
+    end
+    return rec
+  end
+
+  local dir = M.get_dir()
+  local path = M.get_path()
+  ensure_dir(dir)
+  rotate_if_needed(path)
+
+  local payload = line .. "\n"
+  state.summary_cache = nil
+
+  local uv = vim and vim.uv
+  if uv and uv.fs_open and uv.fs_write and uv.fs_close then
+    uv.fs_open(path, "a", 420, function(open_err, fd)
+      if open_err or not fd then
+        if cb then
+          cb(false, open_err)
+        end
+        return
+      end
+      uv.fs_write(fd, payload, -1, function(write_err)
+        uv.fs_close(fd, function()
+          if cb then
+            cb(not write_err, write_err)
+          end
+        end)
+      end)
+    end)
+  else
+    local f = io.open(path, "a")
+    if f then
+      f:write(payload)
+      f:close()
+      if cb then
+        cb(true, nil)
+      end
+    elseif cb then
+      cb(false, "io.open failed")
+    end
+  end
+
+  return rec
+end
+
+--- Read all events from disk (up to max_lines tail if specified).
+function M.read_events(limit)
+  local path = M.get_path()
+  local f = io.open(path, "r")
+  if not f then
+    return {}
+  end
+  local events = {}
+  for line in f:lines() do
+    if line ~= "" then
+      local ok, obj = json_decode(line)
+      if ok and type(obj) == "table" then
+        table.insert(events, obj)
+      end
+    end
+  end
+  f:close()
+
+  if limit and #events > limit then
+    local sliced = {}
+    for i = #events - limit + 1, #events do
+      table.insert(sliced, events[i])
+    end
+    return sliced
+  end
+  return events
+end
+
+local function parse_ts_epoch(ev)
+  if type(ev.ts_epoch) == "number" then
+    return ev.ts_epoch
+  end
+  if type(ev.ts) == "string" then
+    local y, m, d, H, Min, S = ev.ts:match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+    if y then
+      return os.time({
+        year = tonumber(y),
+        month = tonumber(m),
+        day = tonumber(d),
+        hour = tonumber(H),
+        min = tonumber(Min),
+        sec = tonumber(S),
+      })
+    end
+  end
+  return 0
+end
+
+--- Compute rolling 7-day & 30-day per-rule statistics from events.jsonl.
+function M.get_summary(force_refresh)
+  if state.summary_cache and not force_refresh then
+    return state.summary_cache
+  end
+
+  local now = os.time()
+  local cutoff_7d = now - (7 * 86400)
+  local cutoff_30d = now - (30 * 86400)
+  local events = M.read_events()
+
+  local by_rule = {}
+  local totals = {
+    total_events = #events,
+    nudges_7d = 0,
+    nudges_30d = 0,
+    resolved_self_7d = 0,
+    resolved_guided_7d = 0,
+    needed_answer_7d = 0,
+    dismissed_fp_7d = 0,
+    bypasses_7d = 0,
+    self_solve_pct_7d = 0,
+  }
+
+  for _, ev in ipairs(events) do
+    local t = parse_ts_epoch(ev)
+    local rid = ev.rule_id or "UNKNOWN"
+    local r = by_rule[rid]
+    if not r then
+      r = {
+        rule_id = rid,
+        habit_category = ev.habit_category or "general",
+        count_7d = 0,
+        count_30d = 0,
+        resolved_self = 0,
+        resolved_guided = 0,
+        needed_answer = 0,
+        dismissed_fp = 0,
+        dismissed_known = 0,
+        last_seen = 0,
+        blind_spot = ev.blind_spot_match == true,
+      }
+      by_rule[rid] = r
+    end
+    if t > r.last_seen then
+      r.last_seen = t
+    end
+    if ev.blind_spot_match then
+      r.blind_spot = true
+    end
+
+    if t >= cutoff_30d then
+      if ev.event_type == "nudge_shown" then
+        r.count_30d = r.count_30d + 1
+        totals.nudges_30d = totals.nudges_30d + 1
+      end
+    end
+
+    if t >= cutoff_7d then
+      if ev.event_type == "nudge_shown" then
+        r.count_7d = r.count_7d + 1
+        totals.nudges_7d = totals.nudges_7d + 1
+      end
+      if ev.bypassed_ladder then
+        totals.bypasses_7d = totals.bypasses_7d + 1
+      end
+      if ev.outcome == "resolved_self" then
+        r.resolved_self = r.resolved_self + 1
+        totals.resolved_self_7d = totals.resolved_self_7d + 1
+      elseif ev.outcome == "resolved_guided" then
+        r.resolved_guided = r.resolved_guided + 1
+        totals.resolved_guided_7d = totals.resolved_guided_7d + 1
+      elseif ev.outcome == "needed_answer" then
+        r.needed_answer = r.needed_answer + 1
+        totals.needed_answer_7d = totals.needed_answer_7d + 1
+      elseif ev.outcome == "dismissed_fp" then
+        r.dismissed_fp = r.dismissed_fp + 1
+        totals.dismissed_fp_7d = totals.dismissed_fp_7d + 1
+      elseif ev.outcome == "dismissed_known" then
+        r.dismissed_known = r.dismissed_known + 1
+      end
+    end
+  end
+
+  local resolved_total = totals.resolved_self_7d + totals.resolved_guided_7d + totals.needed_answer_7d
+  if resolved_total > 0 then
+    totals.self_solve_pct_7d = math.floor((totals.resolved_self_7d / resolved_total) * 100 + 0.5)
+  end
+
+  local ranked = {}
+  for _, r in pairs(by_rule) do
+    local denom = r.resolved_self + r.resolved_guided + r.needed_answer
+    r.self_solve_pct = denom > 0 and math.floor((r.resolved_self / denom) * 100 + 0.5) or nil
+    table.insert(ranked, r)
+  end
+  table.sort(ranked, function(a, b)
+    if a.count_7d ~= b.count_7d then
+      return a.count_7d > b.count_7d
+    end
+    if a.count_30d ~= b.count_30d then
+      return a.count_30d > b.count_30d
+    end
+    return a.rule_id < b.rule_id
+  end)
+
+  state.summary_cache = {
+    totals = totals,
+    by_rule = by_rule,
+    ranked = ranked,
+  }
+  return state.summary_cache
+end
+
+function M.file_size_bytes()
+  local uv = vim and vim.uv
+  if uv and uv.fs_stat then
+    local stat = uv.fs_stat(M.get_path())
+    return stat and stat.size or 0
+  end
+  return 0
+end
+
+return M
