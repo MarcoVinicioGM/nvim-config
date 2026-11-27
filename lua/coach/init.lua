@@ -247,15 +247,17 @@ function M.weekly_review()
   ui.open_ledger()
 end
 
-function M.sync_tutor()
-  vim.notify(
-    string.format(
-      "Coach: Study Studio sync (%s) arrives in Phase 4. Local events are safely spooled in %s.",
-      M.config.tutor_url,
-      ledger.get_path()
-    ),
-    vim.log.levels.INFO
-  )
+function M.sync_tutor(opts)
+  local ok_b, bridge = pcall(require, "coach.bridge")
+  if not ok_b then
+    vim.notify("Coach: failed to load coach.bridge: " .. tostring(bridge), vim.log.levels.WARN)
+    return
+  end
+  opts = opts or {}
+  bridge.sync_all({
+    notify = opts.notify ~= false,
+    force_context = opts.force_context ~= false,
+  }, opts.on_done)
 end
 
 -- ==================== COMMANDS & SETUP ====================
@@ -317,6 +319,10 @@ local function register_commands()
   vim.api.nvim_create_user_command("CoachCapture", function()
     M.capture_concept()
   end, { desc = "Capture C# concept at cursor into local inbox" })
+
+  vim.api.nvim_create_user_command("CoachSync", function()
+    M.sync_tutor()
+  end, { desc = "Sync Coach telemetry & context with C# Study Studio" })
 end
 
 function M.setup(opts)
@@ -327,6 +333,11 @@ function M.setup(opts)
     if ok_s1 and s1.set_url then
       s1.set_url(M.config.laya_url)
     end
+  end
+
+  local ok_b, bridge = pcall(require, "coach.bridge")
+  if ok_b and opts and opts.tutor_url and bridge.set_url then
+    bridge.set_url(opts.tutor_url)
   end
 
   if state.initialized then
@@ -369,6 +380,29 @@ function M.setup(opts)
       cancel_timer(state.timers, ev.buf)
       cancel_timer(state.tier2_timers, ev.buf)
       ladder.clear_buffer(ev.buf)
+    end,
+  })
+
+  -- Lazily refresh tutor-snapshot.json (15-min TTL) on first C# buffer enter (silent offline)
+  vim.api.nvim_create_autocmd("BufEnter", {
+    group = group,
+    pattern = "*.cs",
+    callback = function()
+      local b = package.loaded["coach.bridge"]
+      if type(b) == "table" and b.fetch_context then
+        pcall(b.fetch_context, { force = false })
+      end
+    end,
+  })
+
+  -- Flush unsent telemetry events & concepts asynchronously on VimLeavePre (silent offline)
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      local b = package.loaded["coach.bridge"]
+      if type(b) == "table" and b.flush_on_leave then
+        pcall(b.flush_on_leave)
+      end
     end,
   })
 

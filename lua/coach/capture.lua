@@ -278,10 +278,20 @@ end
 --- Load unlocked chapters from tutor-snapshot.json (Phase 4 cache) or local CURRICULUM.md.
 --- Default when neither exists: ONLY Book 1 Chapter 1 is active/unlocked (strict spoiler guard).
 local function load_unlocked_chapters(project_root)
-  -- 1. Check tutor-snapshot.json in stdpath("cache")/coach/
+  -- 1. Check tutor-snapshot.json in stdpath("data")/coach/ first (Phase 4 bridge path),
+  --    then fall back to stdpath("cache")/coach/ for backwards compatibility.
+  local candidates = {}
+  local loaded_bridge = package.loaded["coach.bridge"]
+  if type(loaded_bridge) == "table" and loaded_bridge.get_snapshot_path then
+    table.insert(candidates, loaded_bridge.get_snapshot_path())
+  end
+  table.insert(candidates, join_path(ledger.get_dir(), "tutor-snapshot.json"))
   local cache_base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("cache")) or nil
   if cache_base then
-    local snap_path = join_path(cache_base, "coach", "tutor-snapshot.json")
+    table.insert(candidates, join_path(cache_base, "coach", "tutor-snapshot.json"))
+  end
+
+  for _, snap_path in ipairs(candidates) do
     local f = io.open(snap_path, "r")
     if f then
       local content = f:read("*a")
@@ -497,6 +507,10 @@ local function finalize_capture(symbol, signature, def_info, opts)
     status = "pending",
   }
   append_inbox(entry)
+  local ok_b, bridge = pcall(require, "coach.bridge")
+  if ok_b and bridge.notify_concept_captured then
+    pcall(bridge.notify_concept_captured)
+  end
 
   -- Notify cleanly WITHOUT opening a floating window; never spoil unchecked chapters!
   local msg

@@ -261,11 +261,10 @@ function M.triage_hunks(ambiguous, cb)
   next_hunk()
 end
 
--- ==================== LOCAL PENDING HANDOFF (PHASE 4 READY, METADATA-ONLY) ====================
+-- ==================== METADATA-ONLY DIFF HANDOFF (PHASE 4 BRIDGE) ====================
 
---- Record a metadata-only pending diff review hand-off locally for Phase 4 Study Studio sync.
---- ZERO source code, ZERO snippets, ZERO raw file paths.
-function M.record_pending_handoff(hunks, project_root)
+--- Build a strictly metadata-only diff handoff payload (zero source code, zero diff text, zero paths).
+function M.build_handoff_payload(hunks, project_root, event_id)
   local rule_ids = {}
   local seen = {}
   local total_findings = 0
@@ -280,62 +279,115 @@ function M.record_pending_handoff(hunks, project_root)
   end
   table.sort(rule_ids)
 
-  local top_rule = rule_ids[1] or "DIFF_REVIEW"
-  local mode = ladder.get_mode()
+  return {
+    schema_version = 1,
+    event_id = event_id or ("diff-" .. tostring(os.time())),
+    ts = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    project_hash = ledger.project_hash(project_root),
+    mode = ladder.get_mode(),
+    hunk_count = #(hunks or {}),
+    finding_count = total_findings,
+    rule_ids = rule_ids,
+    request = "review my staged C# changes",
+    status = "pending_sync",
+  }
+end
+
+--- Record a metadata-only pending diff review hand-off locally (offline queue).
+--- ZERO source code, ZERO snippets, ZERO raw file paths.
+function M.record_pending_handoff(hunks, project_root)
+  local payload = M.build_handoff_payload(hunks, project_root)
+  local top_rule = payload.rule_ids[1] or "DIFF_REVIEW"
 
   local rec = ledger.record({
-    mode = mode,
+    mode = payload.mode,
     event_type = "diff_review",
     rule_id = top_rule,
     habit_category = "general",
     level = 1,
     max_level_viewed = 1,
     outcome = "pending_handoff",
-    hunk_count = #(hunks or {}),
-    finding_count = total_findings,
+    hunk_count = payload.hunk_count,
+    finding_count = payload.finding_count,
     project_root = project_root,
   })
+  if rec and rec.event_id then
+    payload.event_id = rec.event_id
+  end
 
-  local queue_entry = {
-    schema_version = 1,
-    event_id = rec and rec.event_id or ("diff-" .. tostring(os.time())),
-    ts = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    project_hash = ledger.project_hash(project_root),
-    mode = mode,
-    hunk_count = #(hunks or {}),
-    finding_count = total_findings,
-    rule_ids = rule_ids,
-    status = "pending_sync",
-  }
-
-  local ok_enc, encoded = json_encode(queue_entry)
+  local ok_enc, encoded = json_encode(payload)
   if ok_enc then
     local path = M.pending_queue_path()
     local dir = path:match("^(.*)[/\\][^/\\]+$")
     if dir and vim and vim.fn and vim.fn.mkdir then
       pcall(vim.fn.mkdir, dir, "p")
     end
-    local payload = encoded .. "\n"
+    local line = encoded .. "\n"
     local uv = vim and vim.uv
     if uv and uv.fs_open and uv.fs_write and uv.fs_close then
       uv.fs_open(path, "a", 420, function(open_err, fd)
         if open_err or not fd then
           return
         end
-        uv.fs_write(fd, payload, -1, function()
+        uv.fs_write(fd, line, -1, function()
           uv.fs_close(fd, function() end)
         end)
       end)
     else
       local f = io.open(path, "a")
       if f then
-        f:write(payload)
+        f:write(line)
         f:close()
       end
     end
   end
 
-  return queue_entry
+  return payload
+end
+
+--- Post a metadata-only diff handoff request via coach.bridge; falls back to local queue offline.
+function M.send_handoff(hunks, project_root, cb)
+  cb = cb or function() end
+  local payload = M.build_handoff_payload(hunks, project_root)
+  local top_rule = payload.rule_ids[1] or "DIFF_REVIEW"
+
+  local rec = ledger.record({
+    mode = payload.mode,
+    event_type = "diff_review",
+    rule_id = top_rule,
+    habit_category = "general",
+    level = 1,
+    max_level_viewed = 1,
+    outcome = "pending_handoff",
+    hunk_count = payload.hunk_count,
+    finding_count = payload.finding_count,
+    project_root = project_root,
+  })
+  if rec and rec.event_id then
+    payload.event_id = rec.event_id
+  end
+
+  local ok_b, bridge = pcall(require, "coach.bridge")
+  if not ok_b or not bridge.post_diff_handoff then
+    M.record_pending_handoff(hunks, project_root)
+    cb({
+      ok = false,
+      online = false,
+      queued = true,
+      event_id = payload.event_id,
+      hunk_count = payload.hunk_count,
+      finding_count = payload.finding_count,
+    })
+    return payload
+  end
+
+  bridge.post_diff_handoff(payload, function(res)
+    res = res or { ok = false, online = false, queued = true, event_id = payload.event_id }
+    res.hunk_count = payload.hunk_count
+    res.finding_count = payload.finding_count
+    cb(res)
+  end)
+  return payload
 end
 
 -- ==================== INTERACTIVE SOCRATIC HUNK REVIEW FLOAT ====================
@@ -480,17 +532,30 @@ local function open_review_float(review_hunks, all_hunk_count, project_root)
       },
       {
         key = "s",
-        desc = "Queue pending diff review handoff (Phase 4 sync)",
+        desc = "Send metadata-only diff handoff to Study Studio",
         action = function()
-          local entry = M.record_pending_handoff(review_hunks, project_root)
-          render(
-            string.format(
-              "**Queued for Study Studio sync (Phase 4):** metadata-only handoff `%s` recorded in local ledger (`%d` hunk(s), `%d` finding(s)).",
-              entry.event_id,
-              entry.hunk_count,
-              entry.finding_count
-            )
-          )
+          render("_Sending metadata-only diff handoff to Study Studio..._")
+          M.send_handoff(review_hunks, project_root, function(res)
+            if res and res.online and res.handoff_id then
+              render(
+                string.format(
+                  "**Study Studio handoff sent:** `handoff_id = %s` (metadata-only: `%d` hunk(s), `%d` finding(s)).",
+                  res.handoff_id,
+                  res.hunk_count or #review_hunks,
+                  res.finding_count or 0
+                )
+              )
+            else
+              render(
+                string.format(
+                  "**Queued locally (Study Studio offline):** metadata-only handoff `%s` queued for replay (`%d` hunk(s), `%d` finding(s)).",
+                  (res and res.event_id) or "pending",
+                  (res and res.hunk_count) or #review_hunks,
+                  (res and res.finding_count) or 0
+                )
+              )
+            end
+          end)
         end,
       },
       {

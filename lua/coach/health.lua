@@ -150,28 +150,77 @@ function M.check()
     )
   end
 
-  -- 6. Study Studio reachability (COACH_TUTOR_URL, GET only)
-  local tutor_url = (vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"):gsub("/+$", "")
+  -- 6. Study Studio bridge & reachability (COACH_TUTOR_URL, GET only)
+  local ok_br, bridge = pcall(require, "coach.bridge")
+  local br_status = ok_br and bridge.status() or nil
+  local tutor_url = (br_status and br_status.tutor_url)
+    or (vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"):gsub("/+$", "")
   local has_token = (vim.env.COACH_TUTOR_TOKEN and vim.env.COACH_TUTOR_TOKEN ~= "") and "set" or "unset"
-  local tutor_code, _, tutor_err = bounded_http_get(tutor_url .. "/")
-  if tutor_code and tutor_code >= 200 and tutor_code < 400 then
+
+  local ctx_code, ctx_body, ctx_err = bounded_http_get(tutor_url .. "/api/ide/context")
+  if ctx_code == 200 and ctx_body then
+    local ok_j, ctx = pcall(vim.json.decode, ctx_body)
+    local active = ok_j and type(ctx) == "table" and ctx.curriculum and ctx.curriculum.active
+    local ch_desc = active
+        and string.format("Book %s Ch %s (%s)", tostring(active.book), tostring(active.chapter), tostring(active.title))
+      or "ready"
     health.ok(
       string.format(
-        "Study Studio (%s): reachable (HTTP %d, COACH_TUTOR_TOKEN: %s)",
+        "Study Studio bridge (%s): reachable (GET /api/ide/context HTTP 200, %s, COACH_TUTOR_TOKEN: %s)",
         tutor_url,
-        tutor_code,
+        ch_desc,
         has_token
       )
     )
   else
-    health.warn(
+    local root_code, _, root_err = bounded_http_get(tutor_url .. "/")
+    if root_code and root_code >= 200 and root_code < 400 then
+      health.warn(
+        string.format(
+          "Study Studio (%s): reachable (GET / HTTP %d) but GET /api/ide/context returned %s (live service not restarted yet? COACH_TUTOR_TOKEN: %s)",
+          tutor_url,
+          root_code,
+          tostring(ctx_err or ("HTTP " .. tostring(ctx_code))),
+          has_token
+        )
+      )
+    else
+      health.warn(
+        string.format(
+          "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
+          tutor_url,
+          tostring(root_err or ("HTTP " .. tostring(root_code))),
+          has_token
+        )
+      )
+    end
+  end
+
+  if br_status then
+    local snap_msg
+    if br_status.snapshot_age_sec == nil then
+      snap_msg = "missing (will fetch on next C# buffer or <leader>ms)"
+    else
+      snap_msg = string.format(
+        "%ds old (%s, TTL %ds)",
+        br_status.snapshot_age_sec,
+        br_status.snapshot_fresh and "fresh" or "stale",
+        br_status.snapshot_ttl_sec or 900
+      )
+    end
+    health.info(
       string.format(
-        "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
-        tutor_url,
-        tostring(tutor_err or ("HTTP " .. tostring(tutor_code))),
-        has_token
+        "Bridge sync: last_sync=%s | unsent events=%d (%d bytes) | unsent concepts=%d | unsent handoffs=%d | snapshot=%s",
+        tostring(br_status.last_sync_ts or "never"),
+        br_status.unsent_events or 0,
+        br_status.unsynced_bytes or 0,
+        br_status.unsent_concepts or 0,
+        br_status.unsent_handoffs or 0,
+        snap_msg
       )
     )
+  else
+    health.error("Failed to load coach.bridge: " .. tostring(bridge))
   end
 
   -- 7. Ledger size & queue lag
@@ -194,7 +243,7 @@ function M.check()
         lag.unsynced_bytes,
         lag.concept_inbox_count,
         lag.pending_diff_reviews,
-        tostring(lag.last_sync_ts or "never — Phase 4 sync")
+        tostring(lag.last_sync_ts or "never")
       )
     )
   else

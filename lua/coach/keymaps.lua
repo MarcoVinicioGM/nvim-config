@@ -79,7 +79,7 @@ M.bindings = {
       require("coach").sync_tutor()
     end,
     mode = "n",
-    desc = "Coach: Sync with Study Studio (Phase 4)",
+    desc = "Coach: Sync with Study Studio",
     layer_hint = "L0 left-hand home row (sync)",
   },
   {
@@ -96,7 +96,7 @@ M.bindings = {
 M.float_actions = {
   { surface = "Socratic Card (<leader>mc)", keys = "[a] answer (Laya/rubric) | [n] next hint | [!] L5 (work) | [r] diff apply (L5) | [d] doc | [k] capture | [x] dismiss | [q] close" },
   { surface = "Study Guard (<leader>ae / <leader>aw)", keys = "[n] next Coach hint | [a] continue to AI (logs bypassed_ladder) | [d] doc | [q] close" },
-  { surface = "Diff Coach (<leader>md)", keys = "<CR> jump to line | [n] hint | ]/[ next/prev hunk | [d] doc | [s] queue Phase 4 handoff | [x] dismiss | [q] close" },
+  { surface = "Diff Coach (<leader>md)", keys = "<CR> jump to line | [n] hint | ]/[ next/prev hunk | [d] doc | [s] Study Studio handoff | [x] dismiss | [q] close" },
   { surface = "Mistake Ledger (<leader>ml)", keys = "[d] open top rule doc | [q] close" },
 }
 
