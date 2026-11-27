@@ -171,6 +171,11 @@ return {
     },
     config = function(_, opts)
       local neotest = require("neotest")
+      local ok_tc, test_coach = pcall(require, "coach.test_coach")
+      if ok_tc and type(test_coach.consumer) == "function" then
+        opts.consumers = opts.consumers or {}
+        opts.consumers.coach = test_coach.consumer
+      end
       neotest.setup(opts)
       
       local k = vim.keymap.set
