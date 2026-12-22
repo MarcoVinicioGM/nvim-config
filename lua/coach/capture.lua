@@ -423,40 +423,29 @@ function M.extract_definition_info(results)
   return nil
 end
 
--- ==================== INBOX PERSISTENCE ====================
+-- ==================== INBOX PERSISTENCE (VIA COACH.LEDGER / COACH.SPOOL) ====================
+
+local function dirname(path)
+  return (type(path) == "string" and (path:match("^(.*)[/\\][^/\\]+$") or ".")) or "."
+end
 
 local function append_inbox(entry)
-  local ok_enc, encoded = json_encode(entry)
-  if not ok_enc then
-    return false
-  end
-  local path = M.get_inbox_path()
-  local dir = path:match("^(.*)[/\\][^/\\]+$")
-  if dir and vim and vim.fn and vim.fn.mkdir then
-    pcall(vim.fn.mkdir, dir, "p")
-  end
-  local payload = encoded .. "\n"
-  local uv = vim and vim.uv
-  if uv and uv.fs_open and uv.fs_write and uv.fs_close then
-    uv.fs_open(path, "a", 420, function(open_err, fd)
-      if open_err or not fd then
-        return
-      end
-      uv.fs_write(fd, payload, -1, function()
-        uv.fs_close(fd, function() end)
-      end)
-    end)
-  else
-    local f = io.open(path, "a")
-    if f then
-      f:write(payload)
-      f:close()
-    end
-  end
-  return true
+  local inbox_path = M.get_inbox_path()
+  local ok_sp, err, clean = ledger.record_concept(entry, {
+    data_dir = dirname(inbox_path),
+    mirror_path = inbox_path,
+  })
+  return ok_sp, err, clean
 end
 
 function M.inbox_count()
+  local ok_sp, spool = pcall(require, "coach.spool")
+  if ok_sp and spool.status then
+    local st = spool.status(dirname(M.get_inbox_path()), "concepts")
+    if (st.pending_count or 0) > 0 then
+      return st.pending_count
+    end
+  end
   local f = io.open(M.get_inbox_path(), "r")
   if not f then
     return 0
@@ -565,10 +554,21 @@ local function finalize_capture(symbol, signature, def_info, opts)
     return nil, val_err or "invalid_concept_record"
   end
 
-  append_inbox(entry)
+  local ok_app, app_err = append_inbox(entry)
   local ok_b, bridge = pcall(require, "coach.bridge")
-  if ok_b and bridge.notify_concept_captured then
+  if ok_app and ok_b and bridge.notify_concept_captured then
     pcall(bridge.notify_concept_captured, auth.origin)
+  end
+
+  if not ok_app then
+    local fail_msg = string.format("Coach: captured '%s' locally — sync state UNKNOWN (disk write failed: %s)", entry.symbol, tostring(app_err or "unknown"))
+    if opts.silent ~= true then
+      vim.notify(fail_msg, vim.log.levels.WARN, { title = "Coach Capture" })
+    end
+    if opts.on_done then
+      opts.on_done(nil, app_err or "disk_write_failed")
+    end
+    return nil, app_err or "disk_write_failed"
   end
 
   -- Notify cleanly WITHOUT opening a floating window; never spoil unchecked chapters!

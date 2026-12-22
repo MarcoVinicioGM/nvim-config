@@ -763,16 +763,8 @@ function M.setup(opts)
     end,
   })
 
-  -- Flush unsent telemetry events & concepts asynchronously on VimLeavePre (silent offline)
-  vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = group,
-    callback = function()
-      local b = package.loaded["coach.bridge"]
-      if type(b) == "table" and b.flush_on_leave then
-        pcall(b.flush_on_leave)
-      end
-    end,
-  })
+  -- v4 P12: No exit-time HTTP flush or exit wait. Durable spool segments remain safe on disk
+  -- and drain on startup of the next eligible session, quiet retry timer, or <leader>ms.
 
   return M
 end

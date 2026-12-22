@@ -1,20 +1,21 @@
 -- coach/ledger.lua
--- Append-only JSONL event ledger at stdpath("data")/coach/events.jsonl.
+-- Single durable-write facade over coach/spool.lua (v4 P12).
+-- Owns durable appends for events, concepts, diff handoffs, and quarantine records.
 -- Strictly metadata-only: opaque IDs, rule/topic/unit IDs, level, mode, hashed repo id,
 -- timestamps, attempt/assistance/check/terminal-state practice facts.
 -- ZERO source code, ZERO code snippets, ZERO file paths beyond a salted hash.
 -- Features:
 --   * Opaque session-randomized event IDs via coach.policy
 --   * Strict validation via coach.policy before append (never emits new `resolved_self`)
+--   * Durable per-writer immutable JSONL segments via coach.spool (never rotates away unsent bytes)
 --   * Preserves historical v3 reads (labels legacy records cleanly)
 --   * Out-of-order episode folding by (episode_id, seq) with monotonic maximum assistance
---   * Non-blocking vim.uv fs writes with safe fallback for headless/stubbed tests
+--   * Surfaces disk failures as sync_state = "unknown"
 
 local M = {}
 
 local policy = require("coach.policy")
-
-local MAX_BYTES = 10 * 1024 * 1024 -- 10 MB
+local spool = require("coach.spool")
 
 M.VALID_EVENT_TYPES = {
   nudge_shown = true,
@@ -48,6 +49,8 @@ local state = {
   path_override = nil,
   seq = 0,
   summary_cache = nil,
+  last_write_state = "ok",
+  last_write_error = nil,
 }
 
 local function join_path(...)
@@ -75,6 +78,36 @@ end
 function M.set_path(path)
   state.path_override = path
   state.summary_cache = nil
+  state.last_write_state = "ok"
+  state.last_write_error = nil
+end
+
+function M.get_spool_dir()
+  local dir = M.get_dir()
+  if state.path_override then
+    local base = state.path_override:match("[^/\\]+$") or "events.jsonl"
+    if base ~= "events.jsonl" then
+      local stem = base:gsub("%.jsonl$", "")
+      return join_path(dir, ".spool-" .. stem)
+    end
+  end
+  return dir
+end
+
+function M.get_last_write_state()
+  local ev_err = spool.get_disk_error(M.get_spool_dir(), "events")
+  if ev_err or state.last_write_state == "unknown" then
+    return {
+      sync_state = "unknown",
+      disk_error = true,
+      error = ev_err or state.last_write_error,
+    }
+  end
+  return {
+    sync_state = state.last_write_state,
+    disk_error = false,
+    error = nil,
+  }
 end
 
 function M.project_hash(root)
@@ -118,27 +151,9 @@ local function json_decode(str)
   return false, "no json decoder"
 end
 
-local function ensure_dir(dir)
-  if vim and vim.fn and vim.fn.mkdir then
-    pcall(vim.fn.mkdir, dir, "p")
-  end
-end
-
-local function rotate_if_needed(path)
-  local uv = vim and vim.uv
-  if not uv or not uv.fs_stat then
-    return
-  end
-  local stat = uv.fs_stat(path)
-  if not stat or (stat.size or 0) < MAX_BYTES then
-    return
-  end
-  local p1 = path .. ".1"
-  local p2 = path .. ".2"
-  pcall(uv.fs_unlink, p2)
-  pcall(uv.fs_rename, p1, p2)
-  pcall(uv.fs_rename, path, p1)
-end
+-- Note: unsafe blind rotation (deleting .2 / renaming .1 without checking acks) was
+-- removed in v4 P12. Segment rotation is managed exclusively by coach.spool, which
+-- never rotates away or deletes unsent bytes.
 
 --- Build a strictly metadata-only EventRecord (zero code, zero snippets, zero paths, zero nested free text).
 --- Never emits new `resolved_self` claims.
@@ -159,70 +174,129 @@ function M.project_for_export(rec, capabilities)
   return policy.project_event_v1(rec, capabilities)
 end
 
---- Append an event asynchronously via vim.uv (falls back gracefully if uv unavailable).
---- Calls cb(ok, err) on completion so callers can mark lost/failed writes as `unknown`.
+--- Append an event durably via coach.spool (immutable segment committed after fsync+close).
+--- Calls cb(ok, err, info) on completion so callers can mark lost/failed writes as `unknown`.
 function M.record(fields, cb)
   local rec = M.build_record(fields)
   local ok_val, val_err = policy.validate_event_record(rec)
   if not ok_val then
     if cb then
-      cb(false, val_err or "validation_failed")
+      cb(false, val_err or "validation_failed", { sync_state = "unknown" })
     end
     return rec
   end
 
   local ok_enc, line = json_encode(rec)
   if not ok_enc then
+    state.last_write_state = "unknown"
+    state.last_write_error = tostring(line)
     if cb then
-      cb(false, line)
+      cb(false, line, { sync_state = "unknown", disk_error = true })
     end
     return rec
   end
 
-  local dir = M.get_dir()
-  local path = M.get_path()
-  ensure_dir(dir)
-  rotate_if_needed(path)
-
-  local payload = line .. "\n"
+  local dir = M.get_spool_dir()
+  local mirror_path = M.get_path()
   state.summary_cache = nil
 
-  local uv = vim and vim.uv
-  if uv and uv.fs_open and uv.fs_write and uv.fs_close then
-    uv.fs_open(path, "a", 420, function(open_err, fd)
-      if open_err or not fd then
-        if cb then
-          cb(false, open_err)
-        end
-        return
-      end
-      uv.fs_write(fd, payload, -1, function(write_err)
-        uv.fs_close(fd, function()
-          if cb then
-            cb(not write_err, write_err)
-          end
-        end)
-      end)
-    end)
+  local ok_sp, sp_err, sp_info = spool.append(dir, "events", line .. "\n", {
+    mirror_path = mirror_path,
+  })
+  if not ok_sp or (sp_info and sp_info.disk_error) then
+    state.last_write_state = "unknown"
+    state.last_write_error = sp_err or (sp_info and sp_info.mirror_error) or "spool_write_failed"
   else
-    local f = io.open(path, "a")
-    if f then
-      f:write(payload)
-      f:close()
-      if cb then
-        cb(true, nil)
-      end
-    elseif cb then
-      cb(false, "io.open failed")
+    state.last_write_state = "queued"
+    state.last_write_error = nil
+  end
+
+  if cb then
+    cb(ok_sp and not (sp_info and sp_info.disk_error), sp_err or (sp_info and sp_info.mirror_error), sp_info)
+  end
+
+  if ok_sp then
+    local bridge = package.loaded["coach.bridge"]
+    if type(bridge) == "table" and bridge.notify_event_recorded then
+      pcall(bridge.notify_event_recorded)
     end
   end
 
-  local bridge = package.loaded["coach.bridge"]
-  if type(bridge) == "table" and bridge.notify_event_recorded then
-    pcall(bridge.notify_event_recorded)
-  end
-
   return rec
+end
+
+--- Append a validated catalog concept record durably via coach.spool.
+--- Single durable write path for coach/capture.lua (no independent appender).
+function M.record_concept(candidate, opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  opts = opts or {}
+  local ok_val, val_err, clean = policy.validate_concept_record(candidate)
+  if not ok_val or not clean then
+    if cb then
+      cb(false, val_err or "invalid_concept_record", { sync_state = "unknown" })
+    end
+    return false, val_err or "invalid_concept_record", nil
+  end
+  local dir = opts.data_dir or M.get_dir()
+  local mirror_path = opts.mirror_path
+  local ok_sp, sp_err, sp_info = spool.append(dir, "concepts", clean, {
+    mirror_path = mirror_path,
+    writer_id = opts.writer_id,
+  })
+  if not ok_sp or (sp_info and sp_info.disk_error) then
+    state.last_write_state = "unknown"
+    state.last_write_error = sp_err or (sp_info and sp_info.mirror_error) or "concept_write_failed"
+  end
+  if cb then
+    cb(ok_sp, sp_err, sp_info)
+  end
+  return ok_sp, sp_err, clean
+end
+
+--- Append a validated metadata-only diff handoff record durably via coach.spool.
+--- Single durable write path for coach/diff_coach.lua and coach/bridge.lua.
+function M.record_handoff(candidate, opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  opts = opts or {}
+  local ok_val, val_err, clean = policy.validate_handoff_record(candidate)
+  if not ok_val or not clean then
+    if cb then
+      cb(false, val_err or "invalid_handoff_record", { sync_state = "unknown" })
+    end
+    return false, val_err or "invalid_handoff_record", nil
+  end
+  local dir = opts.data_dir or M.get_dir()
+  local mirror_path = opts.mirror_path
+  local ok_sp, sp_err, sp_info = spool.append(dir, "handoffs", clean, {
+    mirror_path = mirror_path,
+    writer_id = opts.writer_id,
+  })
+  if not ok_sp or (sp_info and sp_info.disk_error) then
+    state.last_write_state = "unknown"
+    state.last_write_error = sp_err or (sp_info and sp_info.mirror_error) or "handoff_write_failed"
+  end
+  if cb then
+    cb(ok_sp, sp_err, sp_info)
+  end
+  return ok_sp, sp_err, clean
+end
+
+--- Quarantine a raw invalid/legacy record via coach.spool.
+function M.quarantine_line(queue_name, raw_line, reason, data_dir)
+  return spool.quarantine_line(data_dir or M.get_dir(), queue_name, raw_line, reason)
+end
+
+--- Create a stateful per-writer handle for offline batching & segment rotation.
+function M.new_writer(stream, opts)
+  opts = opts or {}
+  local dir = opts.data_dir or M.get_dir()
+  return spool.new_writer(dir, stream or "events", opts)
 end
 
 --- Identify historical pre-v4 / legacy records (including legacy `resolved_self` or missing `practice`).
@@ -242,27 +316,48 @@ function M.is_legacy_event(ev)
   return false
 end
 
---- Read all events from disk (up to limit tail if specified), preserving historical reads.
+--- Read all events from legacy events.jsonl and committed spool segments.
+--- Preserves raw duplicate rows inside events.jsonl (for historical audit / fold_episodes testing),
+--- while deduplicating spool segment rows against event_ids already read from events.jsonl.
 function M.read_events(limit, opts)
   opts = opts or {}
+  local events = {}
+  local file_seen = {}
+
   local path = M.get_path()
   local f = io.open(path, "r")
-  if not f then
-    return {}
-  end
-  local events = {}
-  for line in f:lines() do
-    if line ~= "" then
-      local ok, obj = json_decode(line)
-      if ok and type(obj) == "table" then
-        if opts.annotate_legacy then
-          obj.legacy = M.is_legacy_event(obj)
+  if f then
+    for line in f:lines() do
+      if line ~= "" then
+        local ok, obj = json_decode(line)
+        if ok and type(obj) == "table" then
+          local eid = obj.event_id
+          if type(eid) == "string" and eid ~= "" then
+            file_seen[eid] = true
+          end
+          if opts.annotate_legacy then
+            obj.legacy = M.is_legacy_event(obj)
+          end
+          table.insert(events, obj)
         end
-        table.insert(events, obj)
       end
     end
+    f:close()
   end
-  f:close()
+
+  local spool_records = spool.read_all_records(M.get_spool_dir(), "events", { include_done = true })
+  for _, obj in ipairs(spool_records) do
+    local eid = obj.event_id
+    if type(eid) ~= "string" or eid == "" or not file_seen[eid] then
+      if type(eid) == "string" and eid ~= "" then
+        file_seen[eid] = true
+      end
+      if opts.annotate_legacy then
+        obj.legacy = M.is_legacy_event(obj)
+      end
+      table.insert(events, obj)
+    end
+  end
 
   if limit and #events > limit then
     local sliced = {}
@@ -676,36 +771,36 @@ local function count_jsonl_lines(path)
   return n
 end
 
---- Compute local spool queue lag against sync-state.json (consumed by Phase 4 bridge).
+--- Compute local spool queue lag from coach.spool cursor & segments (never blocks on network).
 function M.queue_lag()
   local dir = M.get_dir()
+  local ev_st = spool.status(M.get_spool_dir(), "events")
+  local c_st = spool.status(dir, "concepts")
+  local h_st = spool.status(dir, "handoffs")
   local total_bytes = M.file_size_bytes()
-  local synced_bytes = 0
-  local last_sync_ts = nil
+  local legacy_concepts = count_jsonl_lines(join_path(dir, "concept_inbox.jsonl"))
+  local legacy_handoffs = count_jsonl_lines(join_path(dir, "pending_diff_reviews.jsonl"))
 
-  local sync_path = join_path(dir, "sync-state.json")
-  local f = io.open(sync_path, "r")
-  if f then
-    local content = f:read("*a")
-    f:close()
-    local ok, data = json_decode(content)
-    if ok and type(data) == "table" then
-      synced_bytes = tonumber(data.byte_offset) or 0
-      last_sync_ts = data.last_sync_ts
-    end
+  local sync_state = ev_st.sync_state
+  if ev_st.disk_error or c_st.disk_error or h_st.disk_error or state.last_write_state == "unknown" then
+    sync_state = "unknown"
   end
 
-  local unsynced_bytes = math.max(0, total_bytes - synced_bytes)
-  local concept_inbox_count = count_jsonl_lines(join_path(dir, "concept_inbox.jsonl"))
-  local pending_diff_reviews = count_jsonl_lines(join_path(dir, "pending_diff_reviews.jsonl"))
-
   return {
-    total_bytes = total_bytes,
-    synced_bytes = synced_bytes,
-    unsynced_bytes = unsynced_bytes,
-    last_sync_ts = last_sync_ts,
-    concept_inbox_count = concept_inbox_count,
-    pending_diff_reviews = pending_diff_reviews,
+    total_bytes = math.max(total_bytes, ev_st.pending_bytes or 0),
+    synced_bytes = math.max(0, total_bytes - (ev_st.pending_bytes or 0)),
+    unsynced_bytes = ev_st.pending_bytes or 0,
+    unsent_events = ev_st.pending_count or 0,
+    ready_segments = ev_st.ready_segments or 0,
+    claimed_segments = ev_st.claimed_segments or 0,
+    quarantined_events = ev_st.quarantined_count or 0,
+    held_uncertain_handoffs = h_st.held_uncertain or 0,
+    partial_tail = ev_st.partial_tail == true,
+    sync_state = sync_state,
+    disk_error = ev_st.disk_error or c_st.disk_error or h_st.disk_error or state.last_write_state == "unknown",
+    last_sync_ts = ev_st.last_sync_ts,
+    concept_inbox_count = math.max(c_st.pending_count or 0, legacy_concepts),
+    pending_diff_reviews = math.max(h_st.pending_count or 0, legacy_handoffs),
   }
 end
 

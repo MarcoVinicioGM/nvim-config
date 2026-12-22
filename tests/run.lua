@@ -86,6 +86,11 @@ local SUITES = {
     module = "suites.review",
     desc = "P11: one reusable window for card/review/ledger/keys, keymaps table & aliases, shared episode with staged L2 logged, CRLF/spaces/Unicode/renames vs git diff --cached, reverse selections, partial staging readonly view, focus restore, stale callbacks, :CoachKeys & single-owner <leader>mc",
   },
+  {
+    name = "replay",
+    module = "suites.replay",
+    desc = "P12: crash-safe spool, single durable write path, two writers, 205 events, offline rotation, partial tail, invalid middle row, restart after server commit, short ack, 401, timeout, held uncertain handoffs, v1 receipts, disk failure & unknown sync state, no exit wait",
+  },
 }
 
 local function suite_index()

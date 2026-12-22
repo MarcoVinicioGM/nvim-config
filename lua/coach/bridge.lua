@@ -1,12 +1,18 @@
 -- coach/bridge.lua
--- Async Neovim <-> C# Study Studio HTTP bridge (v4 P02 policy-gated).
+-- Async Neovim <-> C# Study Studio HTTP bridge (v4 P02 policy-gated + P12 crash-safe spool).
 -- Design invariants:
+--   * Consumes immutable committed segments exclusively from coach/spool.lua (no direct offset
+--     tracking of active appender files, no independent queue appenders).
 --   * Loads isolated settings via coach/policy.lua independent of AI plugin load order; shell wins.
 --   * Gates EVERY request through coach/policy.lua before HTTP (denies unknown/employer/unresolved
 --     origins, plane mode, non-HTTPS remote URLs, and forbidden Prove/formal routes).
---   * Quarantines legacy free-text rows (signature, note, free-form request, non-catalog symbols,
---     nested extra fields) locally under quarantine/ before any network operation; never deletes
---     legacy files and never transmits quarantined records.
+--   * Non-destructively migrates valid legacy rows (preserving original event IDs) and quarantines
+--     legacy/invalid free-text rows locally under quarantine/ before any network operation.
+--   * Advances ack cursor ONLY after durable acknowledgement with accepted + duplicates == sent
+--     (or matching v1/extended handoff receipt). Holds uncertain handoffs for reconciliation.
+--   * Bounded exponential backoff; stops auto-retry on HTTP 401/403 until settings change or
+--     explicit manual retry (<leader>ms).
+--   * Coalesces concurrent syncs. Zero dependency on exit-time HTTP (no exit wait).
 --   * Isolates headers: only the exact validated Studio origin gets COACH_TUTOR_TOKEN on POST;
 --     never forwards OPENROUTER_API_KEY; disables redirects; keeps headers & bodies out of argv.
 --   * Strips free text and coach_mode_hint from GET /api/ide/context responses on receipt.
@@ -16,6 +22,7 @@ local M = {}
 
 local ledger = require("coach.ledger")
 local policy = require("coach.policy")
+local spool = require("coach.spool")
 
 M.config = {
   default_url = "http://127.0.0.1:8850",
@@ -23,6 +30,9 @@ M.config = {
   flush_every_n = 25,
   batch_size = 100,
   snapshot_ttl_sec = 15 * 60,
+  backoff_base_sec = 5,
+  backoff_max_sec = 300,
+  retry_interval_ms = 60 * 1000,
 }
 
 local state = {
@@ -32,6 +42,10 @@ local state = {
   flushing_events = false,
   flushing_concepts = false,
   flushing_handoffs = false,
+  rerun_events = false,
+  rerun_concepts = false,
+  rerun_handoffs = false,
+  retry_timer = nil,
 }
 
 local function join_path(...)
@@ -83,6 +97,43 @@ end
 
 local function get_bearer_token()
   return policy.get_setting("COACH_TUTOR_TOKEN")
+end
+
+--- Compute a non-reversible fingerprint of current auth-relevant settings (URL + token presence/digest)
+--- without persisting raw credentials. Used to detect settings changes after HTTP 401/403.
+local function settings_signature()
+  local url = M.get_url()
+  local tok = get_bearer_token() or ""
+  local raw = url .. "\0" .. tok
+  if vim and vim.fn and vim.fn.sha256 then
+    local ok, h = pcall(vim.fn.sha256, raw)
+    if ok and type(h) == "string" and #h >= 16 then
+      return h:sub(1, 16)
+    end
+  end
+  -- Deterministic pure-Lua rolling hash fallback (LuaJIT / Lua 5.1 compatible)
+  local h = 5381
+  for i = 1, #raw do
+    h = (h * 33 + raw:byte(i)) % 4294967296
+  end
+  return string.format("djb-%08x", h)
+end
+
+local function is_non_negative_int(v)
+  return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge and v >= 0 and math.floor(v) == v
+end
+
+local function snapshot_has_capability(cap_name)
+  local snap = M.read_snapshot()
+  if not snap or type(snap.capabilities) ~= "table" then
+    return false
+  end
+  for _, c in ipairs(snap.capabilities) do
+    if c == cap_name then
+      return true
+    end
+  end
+  return false
 end
 
 -- ==================== PUBLIC CONFIG & PATHS ====================
@@ -155,29 +206,11 @@ function M.get_handoffs_path()
   return join_path(M.get_data_dir(), "pending_diff_reviews.jsonl")
 end
 
--- ==================== QUARANTINE FOR LEGACY FREE TEXT ====================
+-- ==================== QUARANTINE (DELEGATED TO COACH.SPOOL) ====================
 
 local function quarantine_raw_line(queue_name, raw_line, reason)
-  local qdir = M.get_quarantine_dir()
-  ensure_dir(qdir)
-  local qpath = join_path(qdir, tostring(queue_name or "legacy") .. ".quarantine.jsonl")
-  local wrapper = {
-    quarantined_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    reason = tostring(reason or "invalid_record"):sub(1, 64),
-    raw = raw_line,
-  }
-  local ok_enc, encoded = json_encode(wrapper)
-  local f = io.open(qpath, "a")
-  if f then
-    if ok_enc then
-      f:write(encoded .. "\n")
-    else
-      f:write(tostring(raw_line) .. "\n")
-    end
-    f:close()
-    return true
-  end
-  return false
+  local ok = spool.quarantine_line(M.get_data_dir(), queue_name, raw_line, reason)
+  return ok == true
 end
 
 -- ==================== ASYNC HTTP TRANSPORT (1500ms TIMEOUT, ZERO ARGV SECRETS) ====================
@@ -345,7 +378,7 @@ local function http_request(method, url, opts, on_done)
   end
 end
 
--- ==================== SYNC STATE & SPOOL HELPERS ====================
+-- ==================== SYNC STATE COMPATIBILITY MIRROR ====================
 
 local function default_sync_state()
   return {
@@ -355,6 +388,10 @@ local function default_sync_state()
     quarantined_events = 0,
     quarantined_concepts = 0,
     quarantined_handoffs = 0,
+    held_uncertain = 0,
+    auth_blocked = false,
+    disk_error = false,
+    sync_state = "synced",
     last_sync_ts = nil,
     last_sync_epoch = 0,
     last_error = nil,
@@ -365,23 +402,26 @@ end
 function M.read_sync_state()
   local st = default_sync_state()
   local f = io.open(M.get_sync_state_path(), "r")
-  if not f then
-    return st
-  end
-  local content = f:read("*a")
-  f:close()
-  local ok, data = json_decode(content)
-  if ok and type(data) == "table" then
-    st.byte_offset = math.max(0, tonumber(data.byte_offset) or 0)
-    st.concepts_byte_offset = math.max(0, tonumber(data.concepts_byte_offset) or 0)
-    st.handoffs_byte_offset = math.max(0, tonumber(data.handoffs_byte_offset) or 0)
-    st.quarantined_events = math.max(0, tonumber(data.quarantined_events) or 0)
-    st.quarantined_concepts = math.max(0, tonumber(data.quarantined_concepts) or 0)
-    st.quarantined_handoffs = math.max(0, tonumber(data.quarantined_handoffs) or 0)
-    st.last_sync_ts = type(data.last_sync_ts) == "string" and data.last_sync_ts or nil
-    st.last_sync_epoch = tonumber(data.last_sync_epoch) or 0
-    st.last_error = type(data.last_error) == "string" and data.last_error or nil
-    st.consecutive_failures = math.max(0, tonumber(data.consecutive_failures) or 0)
+  if f then
+    local content = f:read("*a")
+    f:close()
+    local ok, data = json_decode(content)
+    if ok and type(data) == "table" then
+      st.byte_offset = math.max(0, tonumber(data.byte_offset) or 0)
+      st.concepts_byte_offset = math.max(0, tonumber(data.concepts_byte_offset) or 0)
+      st.handoffs_byte_offset = math.max(0, tonumber(data.handoffs_byte_offset) or 0)
+      st.quarantined_events = math.max(0, tonumber(data.quarantined_events) or 0)
+      st.quarantined_concepts = math.max(0, tonumber(data.quarantined_concepts) or 0)
+      st.quarantined_handoffs = math.max(0, tonumber(data.quarantined_handoffs) or 0)
+      st.held_uncertain = math.max(0, tonumber(data.held_uncertain) or 0)
+      st.auth_blocked = data.auth_blocked == true
+      st.disk_error = data.disk_error == true
+      st.sync_state = type(data.sync_state) == "string" and data.sync_state or st.sync_state
+      st.last_sync_ts = type(data.last_sync_ts) == "string" and data.last_sync_ts or nil
+      st.last_sync_epoch = tonumber(data.last_sync_epoch) or 0
+      st.last_error = type(data.last_error) == "string" and data.last_error or nil
+      st.consecutive_failures = math.max(0, tonumber(data.consecutive_failures) or 0)
+    end
   end
   return st
 end
@@ -412,97 +452,76 @@ function M.write_sync_state(st)
   return true
 end
 
---- Read up to max_items complete validated JSONL records starting at byte_offset.
---- Any record failing strict validation (legacy free text, forbidden keys, nested extras,
---- non-catalog symbols) is quarantined locally and NEVER included in outbound items.
-local function read_jsonl_batch(path, byte_offset, max_items, validator, queue_name)
-  local f = io.open(path, "rb")
-  if not f then
-    return { items = {}, quarantined = 0, next_offset = 0, total_bytes = 0, remaining_bytes = 0 }
-  end
-  local total_bytes = f:seek("end") or 0
-  local offset = tonumber(byte_offset) or 0
-  if offset < 0 or offset > total_bytes then
-    offset = 0
-  end
-  if offset >= total_bytes then
-    f:close()
-    return { items = {}, quarantined = 0, next_offset = offset, total_bytes = total_bytes, remaining_bytes = 0 }
-  end
-
-  f:seek("set", offset)
-  local items = {}
-  local quarantined = 0
-  local cur_offset = offset
-
-  while #items < max_items do
-    local line = f:read("*l")
-    if not line then
-      break
-    end
-    local after_pos = f:seek() or cur_offset
-    local trimmed = line:gsub("\r$", "")
-    if trimmed ~= "" then
-      local ok, obj = json_decode(trimmed)
-      if ok and type(obj) == "table" then
-        if validator then
-          local ok_val, reason, clean = validator(obj)
-          if ok_val and clean then
-            table.insert(items, clean)
-          else
-            quarantine_raw_line(queue_name, trimmed, reason)
-            quarantined = quarantined + 1
-          end
-        else
-          table.insert(items, obj)
-        end
-        cur_offset = after_pos
-      elseif after_pos < total_bytes then
-        quarantine_raw_line(queue_name, trimmed, "malformed_json")
-        quarantined = quarantined + 1
-        cur_offset = after_pos
-      else
-        -- Possible partial trailing write at EOF: do not advance past it yet.
-        break
-      end
-    else
-      cur_offset = after_pos
-    end
+local function refresh_sync_state_mirror()
+  local dir = M.get_data_dir()
+  local ev = spool.status(dir, "events")
+  local co = spool.status(dir, "concepts")
+  local ho = spool.status(dir, "handoffs")
+  local latest_ts = ev.last_sync_ts or co.last_sync_ts or ho.last_sync_ts
+  local latest_ep = math.max(ev.last_sync_epoch or 0, co.last_sync_epoch or 0, ho.last_sync_epoch or 0)
+  local any_disk_err = ev.disk_error or co.disk_error or ho.disk_error
+  local any_auth = ev.auth_blocked or co.auth_blocked or ho.auth_blocked
+  local overall = "synced"
+  if any_disk_err then
+    overall = "unknown"
+  elseif any_auth then
+    overall = "auth_blocked"
+  elseif (ho.held_uncertain or 0) > 0 then
+    overall = "held_uncertain"
+  elseif (ev.pending_count or 0) > 0 or (co.pending_count or 0) > 0 or (ho.pending_count or 0) > 0 then
+    overall = "queued"
   end
 
-  f:close()
-  return {
-    items = items,
-    quarantined = quarantined,
-    next_offset = cur_offset,
-    total_bytes = total_bytes,
-    remaining_bytes = math.max(0, total_bytes - cur_offset),
+  local st = {
+    byte_offset = ev.ack_offset or 0,
+    concepts_byte_offset = co.ack_offset or 0,
+    handoffs_byte_offset = ho.ack_offset or 0,
+    quarantined_events = ev.quarantined_count or 0,
+    quarantined_concepts = co.quarantined_count or 0,
+    quarantined_handoffs = ho.quarantined_count or 0,
+    held_uncertain = ho.held_uncertain or 0,
+    auth_blocked = any_auth,
+    disk_error = any_disk_err,
+    sync_state = overall,
+    last_sync_ts = latest_ts,
+    last_sync_epoch = latest_ep,
+    last_error = ev.last_error or co.last_error or ho.last_error,
+    consecutive_failures = math.max(ev.consecutive_failures or 0, co.consecutive_failures or 0, ho.consecutive_failures or 0),
   }
+  pcall(M.write_sync_state, st)
+  return st
 end
 
-local function count_jsonl_after_offset(path, byte_offset)
-  local f = io.open(path, "rb")
-  if not f then
-    return 0, 0
-  end
-  local total_bytes = f:seek("end") or 0
-  local offset = tonumber(byte_offset) or 0
-  if offset < 0 or offset > total_bytes then
-    offset = 0
-  end
-  if offset >= total_bytes then
-    f:close()
-    return 0, 0
-  end
-  f:seek("set", offset)
-  local count = 0
-  for line in f:lines() do
-    if line and line:gsub("%s+", "") ~= "" then
-      count = count + 1
+-- ==================== AUTH & BACKOFF GUARDS ====================
+
+local function check_retry_gate(dir, stream, opts)
+  local cur = spool.read_cursor(dir, stream)
+  local now = os.time()
+  local sig = settings_signature()
+
+  if cur.auth_blocked then
+    if opts.manual then
+      cur.auth_blocked = false
+      cur.auth_settings_sig = nil
+      cur.backoff_until_epoch = 0
+      spool.write_cursor(dir, stream, cur)
+    elseif cur.auth_settings_sig and cur.auth_settings_sig ~= sig then
+      -- Settings changed (e.g., new token or URL): lift auth block!
+      cur.auth_blocked = false
+      cur.auth_settings_sig = nil
+      cur.backoff_until_epoch = 0
+      cur.consecutive_failures = 0
+      spool.write_cursor(dir, stream, cur)
+    else
+      return false, "auth_blocked"
     end
   end
-  f:close()
-  return count, math.max(0, total_bytes - offset)
+
+  if not opts.manual and (cur.backoff_until_epoch or 0) > now then
+    return false, "backoff"
+  end
+
+  return true, nil
 end
 
 -- ==================== CONTEXT SNAPSHOT (15-MIN TTL) ====================
@@ -612,9 +631,9 @@ function M.fetch_context(opts, cb)
   end)
 end
 
--- ==================== ASYNC BATCHED EVENT & CONCEPT FLUSH ====================
+-- ==================== SPOOL-BASED BATCH DRAIN (EVENTS & CONCEPTS) ====================
 
-function M.flush_events(opts, cb)
+local function flush_batch_stream(spec, opts, cb)
   if type(opts) == "function" then
     cb = opts
     opts = {}
@@ -622,15 +641,15 @@ function M.flush_events(opts, cb)
   opts = opts or {}
   cb = cb or function() end
 
-  if state.flushing_events then
+  if state[spec.in_flight_key] then
+    state[spec.rerun_key] = true
     cb({ ok = true, skipped = "in_flight", sent = 0, accepted = 0, duplicates = 0 }, nil)
     return
   end
 
-  -- Gate BEFORE any network request.
   local auth = policy.authorize_bridge_request({
     base_url = M.get_url(),
-    endpoint_path = "/api/ide/events",
+    endpoint_path = spec.endpoint,
     method = "POST",
     origin = opts.origin,
     bufnr = opts.bufnr,
@@ -642,240 +661,369 @@ function M.flush_events(opts, cb)
     return
   end
 
-  local sync_st = M.read_sync_state()
-  local batch = read_jsonl_batch(
-    M.get_events_path(),
-    sync_st.byte_offset,
-    opts.batch_size or M.config.batch_size,
-    policy.validate_event_record,
-    "events"
-  )
-
-  if batch.quarantined > 0 then
-    sync_st.quarantined_events = (sync_st.quarantined_events or 0) + batch.quarantined
-  end
-
-  if #batch.items == 0 then
-    if batch.next_offset ~= sync_st.byte_offset or batch.quarantined > 0 then
-      sync_st.byte_offset = batch.next_offset
-      M.write_sync_state(sync_st)
-    end
-    state.events_since_flush = 0
+  local dir = M.get_data_dir()
+  local gate_ok, gate_reason = check_retry_gate(dir, spec.stream, opts)
+  if not gate_ok then
+    local st = spool.status(dir, spec.stream)
     cb({
-      ok = true,
+      ok = false,
+      skipped = gate_reason,
+      auth_blocked = gate_reason == "auth_blocked",
+      backoff = gate_reason == "backoff",
       sent = 0,
       accepted = 0,
       duplicates = 0,
-      quarantined = batch.quarantined,
-      unsent = 0,
-    }, nil)
+      quarantined = 0,
+      unsent = st.pending_count or 0,
+      sync_state = st.sync_state,
+      error = gate_reason,
+    }, gate_reason)
     return
   end
 
-  local ok_enc, body = json_encode({
-    client_id = client_id(),
-    events = batch.items,
+  -- Non-destructively migrate any legacy JSONL rows & recover abandoned claims before sending.
+  local mig = spool.migrate_legacy(dir, spec.stream, {
+    legacy_path = spec.legacy_path_fn(),
+    validator = spec.validator,
+    quarantine_name = spec.quarantine_name,
   })
-  if not ok_enc then
-    cb({ ok = false, queued = true, sent = 0 }, "json encode error")
-    return
+  spool.recover_claims(dir, spec.stream)
+
+  state[spec.in_flight_key] = true
+  state[spec.rerun_key] = false
+
+  local total_sent = 0
+  local total_accepted = 0
+  local total_duplicates = 0
+  local total_quarantined = mig.quarantined or 0
+  local total_batches = 0
+  local batch_size = math.min(100, math.max(1, tonumber(opts.batch_size) or M.config.batch_size))
+
+  local function finish(result, err)
+    state[spec.in_flight_key] = false
+    if spec.on_finish then
+      spec.on_finish(result, err)
+    end
+    refresh_sync_state_mirror()
+    local should_rerun = state[spec.rerun_key] and result.ok == true
+    state[spec.rerun_key] = false
+    if should_rerun then
+      vim.schedule(function()
+        pcall(flush_batch_stream, spec, { origin = opts.origin, timeout_ms = opts.timeout_ms })
+      end)
+    end
+    cb(result, err)
   end
 
-  state.flushing_events = true
-  http_request("POST", auth.url, {
-    headers = auth.headers,
-    body = body,
-    timeout = opts.timeout_ms or M.config.timeout_ms,
-  }, function(status, resp_body, err)
-    state.flushing_events = false
-    local latest = M.read_sync_state()
-    if batch.quarantined > 0 then
-      latest.quarantined_events = (latest.quarantined_events or 0) + batch.quarantined
-    end
-
-    if err or status ~= 200 then
-      latest.consecutive_failures = (latest.consecutive_failures or 0) + 1
-      latest.last_error = err or ("HTTP " .. tostring(status))
-      M.write_sync_state(latest)
-      local unsent = count_jsonl_after_offset(M.get_events_path(), latest.byte_offset)
-      cb({
+  local function drain_next()
+    local claim, claim_err = spool.claim_next(dir, spec.stream)
+    if claim_err then
+      local st = spool.status(dir, spec.stream)
+      finish({
         ok = false,
         queued = true,
-        sent = 0,
-        accepted = 0,
-        duplicates = 0,
-        quarantined = batch.quarantined,
-        unsent = unsent,
-        error = latest.last_error,
-      }, latest.last_error)
+        disk_error = true,
+        sync_state = "unknown",
+        sent = total_sent,
+        accepted = total_accepted,
+        duplicates = total_duplicates,
+        quarantined = total_quarantined,
+        batches = total_batches,
+        unsent = st.pending_count or 0,
+        error = claim_err,
+      }, claim_err)
+      return
+    end
+    if not claim then
+      local st = spool.status(dir, spec.stream)
+      finish({
+        ok = true,
+        sent = total_sent,
+        accepted = total_accepted,
+        duplicates = total_duplicates,
+        quarantined = total_quarantined,
+        batches = total_batches,
+        unsent = st.pending_count or 0,
+        partial_tail = st.partial_tail == true,
+        sync_state = st.sync_state,
+      }, nil)
       return
     end
 
-    local ok_dec, data = json_decode(resp_body)
-    if not ok_dec or type(data) ~= "table" or data.ok ~= true then
-      latest.consecutive_failures = (latest.consecutive_failures or 0) + 1
-      latest.last_error = "invalid /api/ide/events response"
-      M.write_sync_state(latest)
-      cb({ ok = false, queued = true, sent = 0, error = latest.last_error }, latest.last_error)
+    local batch, read_err = spool.read_claim_batch(dir, claim, batch_size, spec.validator)
+    if not batch then
+      spool.release_claim(dir, claim, { last_error = read_err })
+      local st = spool.status(dir, spec.stream)
+      finish({
+        ok = false,
+        queued = true,
+        disk_error = true,
+        sync_state = "unknown",
+        sent = total_sent,
+        accepted = total_accepted,
+        duplicates = total_duplicates,
+        quarantined = total_quarantined,
+        batches = total_batches,
+        unsent = st.pending_count or 0,
+        error = read_err,
+      }, read_err)
       return
     end
 
-    latest.byte_offset = batch.next_offset
-    latest.last_sync_ts = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    latest.last_sync_epoch = os.time()
-    latest.consecutive_failures = 0
-    latest.last_error = nil
-    M.write_sync_state(latest)
-    state.events_since_flush = 0
+    total_quarantined = total_quarantined + (batch.quarantined or 0)
 
-    local unsent = count_jsonl_after_offset(M.get_events_path(), latest.byte_offset)
-    cb({
-      ok = true,
-      sent = #batch.items,
-      accepted = tonumber(data.accepted) or 0,
-      duplicates = tonumber(data.duplicates) or 0,
-      quarantined = batch.quarantined,
-      unsent = unsent,
-    }, nil)
-  end)
+    if #batch.items == 0 then
+      if batch.segment_eof then
+        spool.ack_claim(dir, claim, batch, 0)
+        drain_next()
+      elseif batch.has_partial_tail then
+        -- Only incomplete trailing bytes remain; preserve them and stall this segment so
+        -- subsequent committed segments can still drain.
+        spool.release_claim(dir, claim, {
+          has_partial_tail = true,
+          stall_offset = batch.next_offset,
+          stall_size = batch.total_bytes,
+        })
+        drain_next()
+      else
+        spool.release_claim(dir, claim)
+        drain_next()
+      end
+      return
+    end
+
+    local payload_tbl = { client_id = client_id() }
+    payload_tbl[spec.body_key] = batch.items
+    local ok_enc, body = json_encode(payload_tbl)
+    if not ok_enc then
+      spool.release_claim(dir, claim, { last_error = "json_encode_error" })
+      local st = spool.status(dir, spec.stream)
+      finish({
+        ok = false,
+        queued = true,
+        sent = total_sent,
+        accepted = total_accepted,
+        duplicates = total_duplicates,
+        quarantined = total_quarantined,
+        batches = total_batches,
+        unsent = st.pending_count or 0,
+        sync_state = st.sync_state,
+        error = "json encode error",
+      }, "json encode error")
+      return
+    end
+
+    local sent_count = #batch.items
+    http_request("POST", auth.url, {
+      headers = auth.headers,
+      body = body,
+      timeout = opts.timeout_ms or M.config.timeout_ms,
+    }, function(status, resp_body, err)
+      -- HTTP 401/403: auth rejection — stop automatic retries until settings change or manual retry!
+      if not err and (status == 401 or status == 403) then
+        local auth_err = "HTTP " .. tostring(status)
+        spool.release_claim(dir, claim, {
+          last_error = auth_err,
+          auth_blocked = true,
+          auth_settings_sig = settings_signature(),
+          increment_failure = false,
+        })
+        local st = spool.status(dir, spec.stream)
+        finish({
+          ok = false,
+          queued = true,
+          auth_blocked = true,
+          status = status,
+          sent = total_sent,
+          accepted = total_accepted,
+          duplicates = total_duplicates,
+          quarantined = total_quarantined,
+          batches = total_batches,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = auth_err,
+        }, auth_err)
+        return
+      end
+
+      -- Network error / timeout / non-200 HTTP status
+      if err or status ~= 200 then
+        local fail_err = err or ("HTTP " .. tostring(status))
+        spool.release_claim(dir, claim, {
+          last_error = fail_err,
+          increment_failure = true,
+          backoff_base_sec = M.config.backoff_base_sec,
+          backoff_max_sec = M.config.backoff_max_sec,
+        })
+        local st = spool.status(dir, spec.stream)
+        finish({
+          ok = false,
+          queued = true,
+          timeout = type(fail_err) == "string" and fail_err:lower():find("time", 1, true) ~= nil,
+          status = status,
+          sent = total_sent,
+          accepted = total_accepted,
+          duplicates = total_duplicates,
+          quarantined = total_quarantined,
+          batches = total_batches,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = fail_err,
+        }, fail_err)
+        return
+      end
+
+      -- Validate acknowledgement: must be ok=true AND accepted + duplicates == sent!
+      local ok_dec, data = json_decode(resp_body)
+      if not ok_dec or type(data) ~= "table" or data.ok ~= true then
+        local bad_err = "invalid " .. spec.endpoint .. " response"
+        spool.release_claim(dir, claim, {
+          last_error = bad_err,
+          increment_failure = true,
+          backoff_base_sec = M.config.backoff_base_sec,
+          backoff_max_sec = M.config.backoff_max_sec,
+        })
+        local st = spool.status(dir, spec.stream)
+        finish({
+          ok = false,
+          queued = true,
+          sent = total_sent,
+          accepted = total_accepted,
+          duplicates = total_duplicates,
+          quarantined = total_quarantined,
+          batches = total_batches,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = bad_err,
+        }, bad_err)
+        return
+      end
+
+      local acc = data.accepted
+      local dup = data.duplicates
+      if not is_non_negative_int(acc) or not is_non_negative_int(dup) or (acc + dup) ~= sent_count then
+        local short_err = string.format(
+          "short_ack:accepted=%s,duplicates=%s,sent=%d",
+          tostring(acc),
+          tostring(dup),
+          sent_count
+        )
+        spool.release_claim(dir, claim, {
+          last_error = short_err,
+          increment_failure = true,
+          backoff_base_sec = M.config.backoff_base_sec,
+          backoff_max_sec = M.config.backoff_max_sec,
+        })
+        local st = spool.status(dir, spec.stream)
+        finish({
+          ok = false,
+          queued = true,
+          short_ack = true,
+          sent = total_sent,
+          accepted = total_accepted,
+          duplicates = total_duplicates,
+          quarantined = total_quarantined,
+          batches = total_batches,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = short_err,
+        }, short_err)
+        return
+      end
+
+      -- Durably persist cursor BEFORE marking segment complete or advancing!
+      local ok_ack, ack_err, ack_info = spool.ack_claim(dir, claim, batch, sent_count)
+      if not ok_ack then
+        local st = spool.status(dir, spec.stream)
+        finish({
+          ok = false,
+          queued = true,
+          disk_error = true,
+          sync_state = "unknown",
+          sent = total_sent,
+          accepted = total_accepted,
+          duplicates = total_duplicates,
+          quarantined = total_quarantined,
+          batches = total_batches,
+          unsent = st.pending_count or 0,
+          error = ack_err or (ack_info and ack_info.error) or "cursor_persist_failed",
+        }, ack_err or "cursor_persist_failed")
+        return
+      end
+
+      total_sent = total_sent + sent_count
+      total_accepted = total_accepted + acc
+      total_duplicates = total_duplicates + dup
+      total_batches = total_batches + 1
+
+      -- Continue draining until queue is empty or partial tail / error stops us.
+      drain_next()
+    end)
+  end
+
+  drain_next()
+end
+
+function M.flush_events(opts, cb)
+  return flush_batch_stream({
+    stream = "events",
+    endpoint = "/api/ide/events",
+    body_key = "events",
+    quarantine_name = "events",
+    validator = policy.validate_event_record,
+    legacy_path_fn = M.get_events_path,
+    in_flight_key = "flushing_events",
+    rerun_key = "rerun_events",
+    on_finish = function(res)
+      if res and res.ok then
+        state.events_since_flush = 0
+      end
+    end,
+  }, opts, cb)
 end
 
 function M.flush_concepts(opts, cb)
-  if type(opts) == "function" then
-    cb = opts
-    opts = {}
-  end
-  opts = opts or {}
-  cb = cb or function() end
-
-  if state.flushing_concepts then
-    cb({ ok = true, skipped = "in_flight", sent = 0, accepted = 0, duplicates = 0 }, nil)
-    return
-  end
-
-  local auth = policy.authorize_bridge_request({
-    base_url = M.get_url(),
-    endpoint_path = "/api/ide/concepts",
-    method = "POST",
-    origin = opts.origin,
-    bufnr = opts.bufnr,
-    path = opts.path,
-    project_root = opts.project_root,
-  })
-  if not auth.allowed then
-    cb({ ok = false, blocked = true, sent = 0, accepted = 0, duplicates = 0, error = auth.reason }, auth.reason)
-    return
-  end
-
-  local sync_st = M.read_sync_state()
-  local batch = read_jsonl_batch(
-    M.get_concepts_path(),
-    sync_st.concepts_byte_offset,
-    opts.batch_size or M.config.batch_size,
-    policy.validate_concept_record,
-    "concept_inbox"
-  )
-
-  if batch.quarantined > 0 then
-    sync_st.quarantined_concepts = (sync_st.quarantined_concepts or 0) + batch.quarantined
-  end
-
-  if #batch.items == 0 then
-    if batch.next_offset ~= sync_st.concepts_byte_offset or batch.quarantined > 0 then
-      sync_st.concepts_byte_offset = batch.next_offset
-      M.write_sync_state(sync_st)
-    end
-    cb({
-      ok = true,
-      sent = 0,
-      accepted = 0,
-      duplicates = 0,
-      quarantined = batch.quarantined,
-      unsent = 0,
-    }, nil)
-    return
-  end
-
-  local ok_enc, body = json_encode({
-    client_id = client_id(),
-    concepts = batch.items,
-  })
-  if not ok_enc then
-    cb({ ok = false, queued = true, sent = 0 }, "json encode error")
-    return
-  end
-
-  state.flushing_concepts = true
-  http_request("POST", auth.url, {
-    headers = auth.headers,
-    body = body,
-    timeout = opts.timeout_ms or M.config.timeout_ms,
-  }, function(status, resp_body, err)
-    state.flushing_concepts = false
-    local latest = M.read_sync_state()
-    if batch.quarantined > 0 then
-      latest.quarantined_concepts = (latest.quarantined_concepts or 0) + batch.quarantined
-    end
-
-    if err or status ~= 200 then
-      latest.last_error = err or ("HTTP " .. tostring(status))
-      M.write_sync_state(latest)
-      local unsent = count_jsonl_after_offset(M.get_concepts_path(), latest.concepts_byte_offset)
-      cb({
-        ok = false,
-        queued = true,
-        sent = 0,
-        quarantined = batch.quarantined,
-        unsent = unsent,
-        error = latest.last_error,
-      }, latest.last_error)
-      return
-    end
-
-    local ok_dec, data = json_decode(resp_body)
-    if not ok_dec or type(data) ~= "table" or data.ok ~= true then
-      cb({ ok = false, queued = true, sent = 0, error = "invalid /api/ide/concepts response" }, "invalid response")
-      return
-    end
-
-    latest.concepts_byte_offset = batch.next_offset
-    latest.last_sync_ts = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    latest.last_sync_epoch = os.time()
-    latest.last_error = nil
-    M.write_sync_state(latest)
-
-    local unsent = count_jsonl_after_offset(M.get_concepts_path(), latest.concepts_byte_offset)
-    cb({
-      ok = true,
-      sent = #batch.items,
-      accepted = tonumber(data.accepted) or 0,
-      duplicates = tonumber(data.duplicates) or 0,
-      quarantined = batch.quarantined,
-      unsent = unsent,
-    }, nil)
-  end)
+  return flush_batch_stream({
+    stream = "concepts",
+    endpoint = "/api/ide/concepts",
+    body_key = "concepts",
+    quarantine_name = "concept_inbox",
+    validator = policy.validate_concept_record,
+    legacy_path_fn = M.get_concepts_path,
+    in_flight_key = "flushing_concepts",
+    rerun_key = "rerun_concepts",
+  }, opts, cb)
 end
 
--- ==================== DIFF HANDOFF (METADATA-ONLY, NO FREE-FORM REQUEST) ====================
+-- ==================== DIFF HANDOFF (METADATA-ONLY, HOLD UNCERTAIN) ====================
 
-local function queue_handoff_locally(payload)
-  local path = M.get_handoffs_path()
-  ensure_dir(path:match("^(.*)[/\\][^/\\]+$"))
-  local ok_enc, encoded = json_encode(payload)
-  if not ok_enc then
-    return false
+local function validate_handoff_receipt(status, resp_body, err, expected_event_id)
+  if err then
+    return false, "uncertain", err
   end
-  local f = io.open(path, "a")
-  if not f then
-    return false
+  if status == 401 or status == 403 then
+    return false, "auth_blocked", "HTTP " .. tostring(status)
   end
-  f:write(encoded .. "\n")
-  f:close()
-  return true
+  if status ~= 200 then
+    if status and status >= 500 then
+      return false, "uncertain", "HTTP " .. tostring(status)
+    end
+    return false, "rejected", "HTTP " .. tostring(status)
+  end
+  local ok_dec, data = json_decode(resp_body)
+  if not ok_dec or type(data) ~= "table" or data.ok ~= true or type(data.handoff_id) ~= "string" or data.handoff_id == "" then
+    return false, "uncertain", "invalid_handoff_receipt"
+  end
+  -- Extended receipt may echo event_id; if present, it MUST match!
+  if data.event_id ~= nil and tostring(data.event_id) ~= tostring(expected_event_id) then
+    return false, "uncertain", "handoff_event_id_mismatch"
+  end
+  return true, "ok", data.handoff_id
 end
 
 --- Post a metadata-only diff handoff request to POST /api/ide/diff-handoff.
 --- Policy-gated before HTTP; rejects/quarantines free-form request text and invalid fields.
+--- Supports v1 receipts ({ ok = true, handoff_id = ... }) and extended receipts with matching event_id.
 function M.post_diff_handoff(entry, opts, cb)
   if type(opts) == "function" then
     cb = opts
@@ -917,31 +1065,49 @@ function M.post_diff_handoff(entry, opts, cb)
     body = body,
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, resp_body, err)
-    if not err and status == 200 then
-      local ok_dec, data = json_decode(resp_body)
-      if ok_dec and type(data) == "table" and data.ok == true and data.handoff_id then
-        cb({
-          ok = true,
-          online = true,
-          queued = false,
-          handoff_id = tostring(data.handoff_id),
-          event_id = payload.event_id,
-        }, nil)
-        return
-      end
+    local ok_rcpt, kind, val = validate_handoff_receipt(status, resp_body, err, payload.event_id)
+    if ok_rcpt then
+      cb({
+        ok = true,
+        online = true,
+        queued = false,
+        handoff_id = val,
+        event_id = payload.event_id,
+      }, nil)
+      return
     end
 
+    local is_uncertain = (kind == "uncertain")
+    local server_idempotent = snapshot_has_capability("handoff_idempotent_v1")
+    local held = false
+    local queued = false
+
     if opts.queue_on_fail ~= false then
-      queue_handoff_locally(payload)
+      if is_uncertain and not server_idempotent then
+        local ok_hold = spool.hold_uncertain(M.get_data_dir(), "handoffs", payload, val)
+        held = ok_hold == true
+      else
+        local ok_q = ledger.record_handoff(payload, {
+          data_dir = M.get_data_dir(),
+          mirror_path = M.get_handoffs_path(),
+        })
+        queued = ok_q == true
+      end
+      refresh_sync_state_mirror()
     end
+
     cb({
       ok = false,
       online = false,
-      queued = opts.queue_on_fail ~= false,
+      queued = queued,
+      held_uncertain = held,
+      uncertain = is_uncertain,
+      auth_blocked = (kind == "auth_blocked"),
+      status = status,
       handoff_id = nil,
       event_id = payload.event_id,
-      error = err or ("HTTP " .. tostring(status)),
-    }, err or ("HTTP " .. tostring(status)))
+      error = val,
+    }, val)
   end)
 end
 
@@ -954,6 +1120,7 @@ function M.flush_handoffs(opts, cb)
   cb = cb or function() end
 
   if state.flushing_handoffs then
+    state.rerun_handoffs = true
     cb({ ok = true, skipped = "in_flight", sent = 0 }, nil)
     return
   end
@@ -972,80 +1139,278 @@ function M.flush_handoffs(opts, cb)
     return
   end
 
-  local sync_st = M.read_sync_state()
-  local batch = read_jsonl_batch(
-    M.get_handoffs_path(),
-    sync_st.handoffs_byte_offset,
-    25,
-    policy.validate_handoff_record,
-    "pending_diff_reviews"
-  )
-
-  if batch.quarantined > 0 then
-    sync_st.quarantined_handoffs = (sync_st.quarantined_handoffs or 0) + batch.quarantined
-  end
-
-  if #batch.items == 0 then
-    if batch.next_offset ~= sync_st.handoffs_byte_offset or batch.quarantined > 0 then
-      sync_st.handoffs_byte_offset = batch.next_offset
-      M.write_sync_state(sync_st)
-    end
-    cb({ ok = true, sent = 0, quarantined = batch.quarantined, unsent = 0 }, nil)
+  local dir = M.get_data_dir()
+  local gate_ok, gate_reason = check_retry_gate(dir, "handoffs", opts)
+  if not gate_ok then
+    local st = spool.status(dir, "handoffs")
+    cb({
+      ok = false,
+      skipped = gate_reason,
+      auth_blocked = gate_reason == "auth_blocked",
+      backoff = gate_reason == "backoff",
+      sent = 0,
+      held_uncertain = st.held_uncertain or 0,
+      unsent = st.pending_count or 0,
+      sync_state = st.sync_state,
+      error = gate_reason,
+    }, gate_reason)
     return
   end
 
-  state.flushing_handoffs = true
-  local idx = 1
-  local sent = 0
-  local handoff_ids = {}
+  local mig = spool.migrate_legacy(dir, "handoffs", {
+    legacy_path = M.get_handoffs_path(),
+    validator = policy.validate_handoff_record,
+    quarantine_name = "pending_diff_reviews",
+  })
+  spool.recover_claims(dir, "handoffs")
 
-  local function send_next()
-    if idx > #batch.items then
-      state.flushing_handoffs = false
-      local latest = M.read_sync_state()
-      latest.handoffs_byte_offset = batch.next_offset
-      if batch.quarantined > 0 then
-        latest.quarantined_handoffs = (latest.quarantined_handoffs or 0) + batch.quarantined
-      end
-      latest.last_sync_ts = os.date("!%Y-%m-%dT%H:%M:%SZ")
-      latest.last_sync_epoch = os.time()
-      M.write_sync_state(latest)
-      cb({ ok = true, sent = sent, handoff_ids = handoff_ids, quarantined = batch.quarantined, unsent = 0 }, nil)
+  state.flushing_handoffs = true
+  state.rerun_handoffs = false
+
+  local sent = 0
+  local held_now = 0
+  local handoff_ids = {}
+  local quarantined = mig.quarantined or 0
+  local server_idempotent = snapshot_has_capability("handoff_idempotent_v1")
+
+  local function finish(result, err)
+    state.flushing_handoffs = false
+    refresh_sync_state_mirror()
+    local should_rerun = state.rerun_handoffs and result.ok == true
+    state.rerun_handoffs = false
+    if should_rerun then
+      vim.schedule(function()
+        pcall(M.flush_handoffs, { origin = opts.origin, timeout_ms = opts.timeout_ms })
+      end)
+    end
+    cb(result, err)
+  end
+
+  local function drain_next()
+    local claim, claim_err = spool.claim_next(dir, "handoffs")
+    if claim_err then
+      local st = spool.status(dir, "handoffs")
+      finish({
+        ok = false,
+        queued = true,
+        disk_error = true,
+        sync_state = "unknown",
+        sent = sent,
+        held_uncertain = st.held_uncertain or 0,
+        handoff_ids = handoff_ids,
+        quarantined = quarantined,
+        unsent = st.pending_count or 0,
+        error = claim_err,
+      }, claim_err)
       return
     end
-    local item = batch.items[idx]
-    idx = idx + 1
-    M.post_diff_handoff(item, {
-      queue_on_fail = false,
-      timeout_ms = opts.timeout_ms,
-      origin = auth.origin,
-    }, function(res, err)
-      if not res or not res.ok then
-        state.flushing_handoffs = false
-        local latest = M.read_sync_state()
-        local unsent = count_jsonl_after_offset(M.get_handoffs_path(), latest.handoffs_byte_offset)
-        cb({
-          ok = false,
-          queued = true,
-          sent = sent,
-          quarantined = batch.quarantined,
-          unsent = unsent,
-          error = err,
-        }, err)
+    if not claim then
+      local st = spool.status(dir, "handoffs")
+      finish({
+        ok = (held_now == 0),
+        sent = sent,
+        held_now = held_now,
+        held_uncertain = st.held_uncertain or 0,
+        handoff_ids = handoff_ids,
+        quarantined = quarantined,
+        unsent = st.pending_count or 0,
+        sync_state = st.sync_state,
+      }, held_now > 0 and "held_uncertain" or nil)
+      return
+    end
+
+    local batch, read_err = spool.read_claim_batch(dir, claim, 1, policy.validate_handoff_record)
+    if not batch then
+      spool.release_claim(dir, claim, { last_error = read_err })
+      local st = spool.status(dir, "handoffs")
+      finish({
+        ok = false,
+        queued = true,
+        disk_error = true,
+        sync_state = "unknown",
+        sent = sent,
+        held_uncertain = st.held_uncertain or 0,
+        handoff_ids = handoff_ids,
+        quarantined = quarantined,
+        unsent = st.pending_count or 0,
+        error = read_err,
+      }, read_err)
+      return
+    end
+
+    quarantined = quarantined + (batch.quarantined or 0)
+
+    if #batch.items == 0 then
+      if batch.segment_eof then
+        spool.ack_claim(dir, claim, batch, 0)
+        drain_next()
+      elseif batch.has_partial_tail then
+        spool.release_claim(dir, claim, {
+          has_partial_tail = true,
+          stall_offset = batch.next_offset,
+          stall_size = batch.total_bytes,
+        })
+        drain_next()
+      else
+        spool.release_claim(dir, claim)
+        drain_next()
+      end
+      return
+    end
+
+    local item = batch.items[1]
+    local ok_enc, body = json_encode(item)
+    if not ok_enc then
+      spool.release_claim(dir, claim, { last_error = "json_encode_error" })
+      local st = spool.status(dir, "handoffs")
+      finish({
+        ok = false,
+        queued = true,
+        sent = sent,
+        held_uncertain = st.held_uncertain or 0,
+        handoff_ids = handoff_ids,
+        quarantined = quarantined,
+        unsent = st.pending_count or 0,
+        error = "json encode error",
+      }, "json encode error")
+      return
+    end
+
+    http_request("POST", auth.url, {
+      headers = auth.headers,
+      body = body,
+      timeout = opts.timeout_ms or M.config.timeout_ms,
+    }, function(status, resp_body, err)
+      local ok_rcpt, kind, val = validate_handoff_receipt(status, resp_body, err, item.event_id)
+      if ok_rcpt then
+        local ok_ack, ack_err = spool.ack_claim(dir, claim, batch, 1)
+        if not ok_ack then
+          local st = spool.status(dir, "handoffs")
+          finish({
+            ok = false,
+            queued = true,
+            disk_error = true,
+            sync_state = "unknown",
+            sent = sent,
+            held_uncertain = st.held_uncertain or 0,
+            handoff_ids = handoff_ids,
+            quarantined = quarantined,
+            unsent = st.pending_count or 0,
+            error = ack_err,
+          }, ack_err)
+          return
+        end
+        sent = sent + 1
+        table.insert(handoff_ids, val)
+        drain_next()
         return
       end
-      sent = sent + 1
-      if res.handoff_id then
-        table.insert(handoff_ids, res.handoff_id)
+
+      if kind == "auth_blocked" then
+        spool.release_claim(dir, claim, {
+          last_error = val,
+          auth_blocked = true,
+          auth_settings_sig = settings_signature(),
+          increment_failure = false,
+        })
+        local st = spool.status(dir, "handoffs")
+        finish({
+          ok = false,
+          queued = true,
+          auth_blocked = true,
+          status = status,
+          sent = sent,
+          held_uncertain = st.held_uncertain or 0,
+          handoff_ids = handoff_ids,
+          quarantined = quarantined,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = val,
+        }, val)
+        return
       end
-      send_next()
+
+      -- Uncertain delivery on non-idempotent v1 server: hold locally for reconciliation
+      -- and DO NOT automatically retry!
+      if kind == "uncertain" and not server_idempotent then
+        local ok_hold, hold_err = spool.hold_uncertain(dir, "handoffs", item, val)
+        if not ok_hold then
+          spool.release_claim(dir, claim, { last_error = hold_err or val })
+          local st = spool.status(dir, "handoffs")
+          finish({
+            ok = false,
+            queued = true,
+            disk_error = true,
+            sync_state = "unknown",
+            sent = sent,
+            held_uncertain = st.held_uncertain or 0,
+            handoff_ids = handoff_ids,
+            quarantined = quarantined,
+            unsent = st.pending_count or 0,
+            error = hold_err or val,
+          }, hold_err or val)
+          return
+        end
+        local ok_ack, ack_err = spool.ack_claim(dir, claim, batch, 0)
+        if not ok_ack then
+          local st = spool.status(dir, "handoffs")
+          finish({
+            ok = false,
+            queued = true,
+            disk_error = true,
+            sync_state = "unknown",
+            sent = sent,
+            held_uncertain = st.held_uncertain or 0,
+            handoff_ids = handoff_ids,
+            quarantined = quarantined,
+            unsent = st.pending_count or 0,
+            error = ack_err,
+          }, ack_err)
+          return
+        end
+        held_now = held_now + 1
+        local st = spool.status(dir, "handoffs")
+        finish({
+          ok = false,
+          held_uncertain = st.held_uncertain or 0,
+          held_now = held_now,
+          uncertain = true,
+          sent = sent,
+          handoff_ids = handoff_ids,
+          quarantined = quarantined,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = val,
+        }, val)
+        return
+      end
+
+      -- Server advertises idempotent handoffs OR explicit non-auth rejection: release for retry/backoff.
+      spool.release_claim(dir, claim, {
+        last_error = val,
+        increment_failure = true,
+        backoff_base_sec = M.config.backoff_base_sec,
+        backoff_max_sec = M.config.backoff_max_sec,
+      })
+      local st = spool.status(dir, "handoffs")
+      finish({
+        ok = false,
+        queued = true,
+        sent = sent,
+        held_uncertain = st.held_uncertain or 0,
+        handoff_ids = handoff_ids,
+        quarantined = quarantined,
+        unsent = st.pending_count or 0,
+        sync_state = st.sync_state,
+        error = val,
+      }, val)
     end)
   end
 
-  send_next()
+  drain_next()
 end
 
--- ==================== ORCHESTRATION & TRIGGERS ====================
+-- ==================== ORCHESTRATION, RETRY TIMER & TRIGGERS ====================
 
 function M.sync_all(opts, cb)
   if type(opts) == "function" then
@@ -1097,10 +1462,12 @@ function M.sync_all(opts, cb)
             else
               vim.notify(
                 string.format(
-                  "Coach sync: tutor offline/blocked (%s) — queued locally (%d unsent event(s), %d concept(s)).",
+                  "Coach sync: %s (%s) — unsent: %d event(s), %d concept(s), held: %d.",
+                  st.sync_state or "offline",
                   M.get_url(),
                   st.unsent_events,
-                  st.unsent_concepts
+                  st.unsent_concepts,
+                  st.held_uncertain or 0
                 ),
                 vim.log.levels.INFO,
                 { title = "Coach Bridge" }
@@ -1116,6 +1483,7 @@ function M.sync_all(opts, cb)
 end
 
 --- Called by coach.ledger on every recorded event; silently flushes every N events (default 25).
+--- Respects auth_blocked and backoff via flush_events().
 function M.notify_event_recorded(origin)
   state.events_since_flush = state.events_since_flush + 1
   local threshold = tonumber(M.config.flush_every_n) or 25
@@ -1127,46 +1495,108 @@ function M.notify_event_recorded(origin)
   end
 end
 
---- Called by coach.capture after appending to concept_inbox.jsonl; silently flushes asynchronously.
+--- Called by coach.capture after durable spool append; silently flushes asynchronously.
 function M.notify_concept_captured(origin)
   vim.schedule(function()
     pcall(M.flush_concepts, { notify = false, origin = origin })
   end)
 end
 
---- Best-effort non-blocking flush on VimLeavePre (never errors or notifies).
+--- Start a quiet retry timer (unref'd so it NEVER keeps Neovim alive or delays exit).
+function M.start_retry_timer(interval_ms, opts)
+  M.stop_retry_timer()
+  local uv = vim and vim.uv
+  if not (uv and uv.new_timer) then
+    return false
+  end
+  local ms = math.max(1000, tonumber(interval_ms) or M.config.retry_interval_ms)
+  opts = opts or {}
+  local timer = uv.new_timer()
+  if not timer then
+    return false
+  end
+  pcall(function()
+    if timer.unref then
+      timer:unref()
+    end
+  end)
+  timer:start(
+    ms,
+    ms,
+    vim.schedule_wrap(function()
+      local st = M.status()
+      if st.unsent_events > 0 or st.ready_segments > 0 then
+        pcall(M.flush_events, { notify = false, origin = opts.origin })
+      end
+      if st.unsent_concepts > 0 then
+        pcall(M.flush_concepts, { notify = false, origin = opts.origin })
+      end
+    end)
+  )
+  state.retry_timer = timer
+  return true
+end
+
+function M.stop_retry_timer()
+  if state.retry_timer then
+    local t = state.retry_timer
+    state.retry_timer = nil
+    pcall(function()
+      t:stop()
+      t:close()
+    end)
+  end
+end
+
+--- v4 P12: Exit-time HTTP is removed (zero exit wait). Durable spool segments remain on disk
+--- and drain on the next eligible session startup, quiet retry timer, or <leader>ms.
 function M.flush_on_leave()
-  local st = M.status()
-  if st.unsent_events > 0 then
-    pcall(M.flush_events, { notify = false, timeout_ms = 1000 })
-  end
-  if st.unsent_concepts > 0 then
-    pcall(M.flush_concepts, { notify = false, timeout_ms = 1000 })
-  end
+  return { ok = true, skipped = "no_exit_wait" }
 end
 
 function M.status()
   policy.load_settings()
-  local sync_st = M.read_sync_state()
-  local unsent_events, unsynced_bytes = count_jsonl_after_offset(M.get_events_path(), sync_st.byte_offset)
-  local unsent_concepts = count_jsonl_after_offset(M.get_concepts_path(), sync_st.concepts_byte_offset)
-  local unsent_handoffs = count_jsonl_after_offset(M.get_handoffs_path(), sync_st.handoffs_byte_offset)
+  local dir = M.get_data_dir()
+  local ev = spool.status(dir, "events")
+  local co = spool.status(dir, "concepts")
+  local ho = spool.status(dir, "handoffs")
   local _, snap_age, snap_fresh = M.read_snapshot()
+
+  local any_disk_err = ev.disk_error or co.disk_error or ho.disk_error
+  local any_auth = ev.auth_blocked or co.auth_blocked or ho.auth_blocked
+  local overall = "synced"
+  if any_disk_err then
+    overall = "unknown"
+  elseif any_auth then
+    overall = "auth_blocked"
+  elseif (ho.held_uncertain or 0) > 0 then
+    overall = "held_uncertain"
+  elseif (ev.pending_count or 0) > 0 or (co.pending_count or 0) > 0 or (ho.pending_count or 0) > 0 then
+    overall = "queued"
+  end
 
   return {
     tutor_url = M.get_url(),
     has_token = get_bearer_token() ~= nil,
-    last_sync_ts = sync_st.last_sync_ts,
-    last_sync_epoch = sync_st.last_sync_epoch,
-    unsent_events = unsent_events,
-    unsent_concepts = unsent_concepts,
-    unsent_handoffs = unsent_handoffs,
-    unsynced_bytes = unsynced_bytes,
-    quarantined_events = sync_st.quarantined_events or 0,
-    quarantined_concepts = sync_st.quarantined_concepts or 0,
-    quarantined_handoffs = sync_st.quarantined_handoffs or 0,
-    consecutive_failures = sync_st.consecutive_failures,
-    last_error = sync_st.last_error,
+    sync_state = overall,
+    disk_error = any_disk_err,
+    auth_blocked = any_auth,
+    backoff_until_epoch = math.max(ev.backoff_until_epoch or 0, co.backoff_until_epoch or 0, ho.backoff_until_epoch or 0),
+    last_sync_ts = ev.last_sync_ts or co.last_sync_ts or ho.last_sync_ts,
+    last_sync_epoch = math.max(ev.last_sync_epoch or 0, co.last_sync_epoch or 0, ho.last_sync_epoch or 0),
+    unsent_events = ev.pending_count or 0,
+    unsent_concepts = co.pending_count or 0,
+    unsent_handoffs = ho.pending_count or 0,
+    unsynced_bytes = ev.pending_bytes or 0,
+    ready_segments = ev.ready_segments or 0,
+    claimed_segments = ev.claimed_segments or 0,
+    held_uncertain = ho.held_uncertain or 0,
+    partial_tail = ev.partial_tail == true or co.partial_tail == true or ho.partial_tail == true,
+    quarantined_events = ev.quarantined_count or 0,
+    quarantined_concepts = co.quarantined_count or 0,
+    quarantined_handoffs = ho.quarantined_count or 0,
+    consecutive_failures = math.max(ev.consecutive_failures or 0, co.consecutive_failures or 0, ho.consecutive_failures or 0),
+    last_error = ev.last_error or co.last_error or ho.last_error,
     snapshot_path = M.get_snapshot_path(),
     snapshot_age_sec = snap_age,
     snapshot_fresh = snap_fresh,

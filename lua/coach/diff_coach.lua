@@ -579,7 +579,11 @@ function M.build_handoff_payload(hunks, project_root, event_id)
   }
 end
 
---- Record a metadata-only pending diff review hand-off locally (offline queue).
+local function dirname(path)
+  return (type(path) == "string" and (path:match("^(.*)[/\\][^/\\]+$") or ".")) or "."
+end
+
+--- Record a metadata-only pending diff review hand-off durably via coach.ledger / coach.spool.
 --- ZERO source code, ZERO snippets, ZERO raw file paths, ZERO free-form request text.
 function M.record_pending_handoff(hunks, project_root)
   local auth = policy.authorize_capture({ project_root = project_root })
@@ -606,36 +610,13 @@ function M.record_pending_handoff(hunks, project_root)
     payload.event_id = rec.event_id
   end
 
-  local ok_val, val_err, clean_payload = policy.validate_handoff_record(payload)
-  if not ok_val or not clean_payload then
-    return nil, val_err or "invalid_handoff"
-  end
-
-  local ok_enc, encoded = json_encode(clean_payload)
-  if ok_enc then
-    local path = M.pending_queue_path()
-    local dir = path:match("^(.*)[/\\][^/\\]+$")
-    if dir and vim and vim.fn and vim.fn.mkdir then
-      pcall(vim.fn.mkdir, dir, "p")
-    end
-    local line = encoded .. "\n"
-    local uv = vim and vim.uv
-    if uv and uv.fs_open and uv.fs_write and uv.fs_close then
-      uv.fs_open(path, "a", 420, function(open_err, fd)
-        if open_err or not fd then
-          return
-        end
-        uv.fs_write(fd, line, -1, function()
-          uv.fs_close(fd, function() end)
-        end)
-      end)
-    else
-      local f = io.open(path, "a")
-      if f then
-        f:write(line)
-        f:close()
-      end
-    end
+  local qpath = M.pending_queue_path()
+  local ok_sp, sp_err, clean_payload = ledger.record_handoff(payload, {
+    data_dir = dirname(qpath),
+    mirror_path = qpath,
+  })
+  if not ok_sp or not clean_payload then
+    return nil, sp_err or "invalid_handoff"
   end
 
   return clean_payload, nil
