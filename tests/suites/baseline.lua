@@ -5,6 +5,7 @@
 local M = {}
 
 local CORE_MODULES = {
+  "coach.policy",
   "coach.rules",
   "coach.detectors",
   "coach.ladder",

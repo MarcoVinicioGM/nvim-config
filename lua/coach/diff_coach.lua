@@ -13,6 +13,7 @@ local detectors = require("coach.detectors")
 local rules = require("coach.rules")
 local ladder = require("coach.ladder")
 local ledger = require("coach.ledger")
+local policy = require("coach.policy")
 local ui_helpers = require("utils.ui-helpers")
 
 local LAYA_TIMEOUT_MS = 1500
@@ -263,7 +264,7 @@ end
 
 -- ==================== METADATA-ONLY DIFF HANDOFF (PHASE 4 BRIDGE) ====================
 
---- Build a strictly metadata-only diff handoff payload (zero source code, zero diff text, zero paths).
+--- Build a strictly metadata-only diff handoff payload (zero source code, zero diff text, zero paths, zero free-form request).
 function M.build_handoff_payload(hunks, project_root, event_id)
   local rule_ids = {}
   local seen = {}
@@ -271,7 +272,7 @@ function M.build_handoff_payload(hunks, project_root, event_id)
   for _, h in ipairs(hunks or {}) do
     for _, f in ipairs(h.findings or {}) do
       total_findings = total_findings + 1
-      if not seen[f.rule_id] then
+      if f.rule_id and policy.is_valid_rule_id(f.rule_id) and not seen[f.rule_id] then
         seen[f.rule_id] = true
         table.insert(rule_ids, f.rule_id)
       end
@@ -279,24 +280,33 @@ function M.build_handoff_payload(hunks, project_root, event_id)
   end
   table.sort(rule_ids)
 
+  local mode = ladder.get_mode()
+  if mode ~= "study" and mode ~= "work" then
+    mode = "study"
+  end
+
   return {
     schema_version = 1,
-    event_id = event_id or ("diff-" .. tostring(os.time())),
+    event_id = (type(event_id) == "string" and event_id:match("^[A-Za-z0-9_%-]+$")) and event_id or ("diff-" .. tostring(os.time())),
     ts = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    project_hash = ledger.project_hash(project_root),
-    mode = ladder.get_mode(),
+    project_hash = policy.project_hash(project_root),
+    mode = mode,
     hunk_count = #(hunks or {}),
     finding_count = total_findings,
     rule_ids = rule_ids,
-    request = "review my staged C# changes",
     status = "pending_sync",
   }
 end
 
 --- Record a metadata-only pending diff review hand-off locally (offline queue).
---- ZERO source code, ZERO snippets, ZERO raw file paths.
+--- ZERO source code, ZERO snippets, ZERO raw file paths, ZERO free-form request text.
 function M.record_pending_handoff(hunks, project_root)
-  local payload = M.build_handoff_payload(hunks, project_root)
+  local auth = policy.authorize_capture({ project_root = project_root })
+  if not auth.allowed then
+    return nil, auth.reason
+  end
+
+  local payload = M.build_handoff_payload(hunks, auth.origin.canonical_root or project_root)
   local top_rule = payload.rule_ids[1] or "DIFF_REVIEW"
 
   local rec = ledger.record({
@@ -309,13 +319,18 @@ function M.record_pending_handoff(hunks, project_root)
     outcome = "pending_handoff",
     hunk_count = payload.hunk_count,
     finding_count = payload.finding_count,
-    project_root = project_root,
+    project_root = auth.origin.canonical_root or project_root,
   })
   if rec and rec.event_id then
     payload.event_id = rec.event_id
   end
 
-  local ok_enc, encoded = json_encode(payload)
+  local ok_val, val_err, clean_payload = policy.validate_handoff_record(payload)
+  if not ok_val or not clean_payload then
+    return nil, val_err or "invalid_handoff"
+  end
+
+  local ok_enc, encoded = json_encode(clean_payload)
   if ok_enc then
     local path = M.pending_queue_path()
     local dir = path:match("^(.*)[/\\][^/\\]+$")
@@ -342,13 +357,25 @@ function M.record_pending_handoff(hunks, project_root)
     end
   end
 
-  return payload
+  return clean_payload, nil
 end
 
 --- Post a metadata-only diff handoff request via coach.bridge; falls back to local queue offline.
 function M.send_handoff(hunks, project_root, cb)
   cb = cb or function() end
-  local payload = M.build_handoff_payload(hunks, project_root)
+  local auth = policy.authorize_capture({ project_root = project_root })
+  if not auth.allowed then
+    cb({
+      ok = false,
+      online = false,
+      queued = false,
+      blocked = true,
+      error = auth.reason,
+    })
+    return nil, auth.reason
+  end
+
+  local payload = M.build_handoff_payload(hunks, auth.origin.canonical_root or project_root)
   local top_rule = payload.rule_ids[1] or "DIFF_REVIEW"
 
   local rec = ledger.record({
@@ -361,7 +388,7 @@ function M.send_handoff(hunks, project_root, cb)
     outcome = "pending_handoff",
     hunk_count = payload.hunk_count,
     finding_count = payload.finding_count,
-    project_root = project_root,
+    project_root = auth.origin.canonical_root or project_root,
   })
   if rec and rec.event_id then
     payload.event_id = rec.event_id
@@ -381,7 +408,7 @@ function M.send_handoff(hunks, project_root, cb)
     return payload
   end
 
-  bridge.post_diff_handoff(payload, function(res)
+  bridge.post_diff_handoff(payload, { origin = auth.origin }, function(res)
     res = res or { ok = false, online = false, queued = true, event_id = payload.event_id }
     res.hunk_count = payload.hunk_count
     res.finding_count = payload.finding_count

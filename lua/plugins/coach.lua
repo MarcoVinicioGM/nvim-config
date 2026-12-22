@@ -1,11 +1,13 @@
 -- plugins/coach.lua
 -- Local LazyVim spec for the zero-cost C# Coach core (Phase 2).
--- Zero external dependencies; registers the lualine whisper badge (`💡N`).
+-- Matches the local `dir = vim.fn.stdpath("config") .. "/lua"` convention used
+-- by ai-tools and mentor-rag, with a distinct name. Zero external dependencies;
+-- registers the optional lualine whisper badge (`💡N`).
 
 return {
   {
     name = "coach",
-    dir = vim.fs.joinpath(vim.fn.stdpath("config"), "lua", "coach"),
+    dir = vim.fn.stdpath("config") .. "/lua",
     event = "VeryLazy",
     config = function()
       require("coach").setup()

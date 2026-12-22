@@ -79,6 +79,41 @@ function M.check()
     end
   end
 
+  -- 1b. Boot profile & isolated lockfile status (P04)
+  local bp = vim.g.nvim_boot_profile
+  if type(bp) ~= "table" then
+    local ok_lp, lp = pcall(require, "config.lazy_profiles")
+    if ok_lp then
+      bp = lp.select()
+    end
+  end
+  if type(bp) == "table" then
+    local mode_label = bp.mode or (bp.lazy_present and "lazy" or "no_download_fallback")
+    if bp.name == "full" then
+      health.ok(string.format("Boot profile: %s (%s) — %s", bp.name, mode_label, bp.reason or ""))
+    else
+      health.warn(string.format("Boot profile: %s (%s) — %s", tostring(bp.name), mode_label, bp.reason or ""))
+    end
+    health.info(string.format("Plugin root: %s | Lockfile: %s (isolated: %s)", tostring(bp.root), tostring(bp.lockfile), tostring(bp.is_isolated)))
+    health.info(
+      string.format(
+        "lazy.nvim provider: %s | no_download: %s | checker: %s",
+        bp.lazy_present and "present" or "absent",
+        tostring(bp.no_download == true),
+        tostring(bp.checker_enabled == true)
+      )
+    )
+    if type(bp.unavailable) == "table" and #bp.unavailable > 0 then
+      for _, item in ipairs(bp.unavailable) do
+        health.info("Unavailable in this profile: " .. tostring(item))
+      end
+    end
+  end
+
+  local offline_mode = (type(bp) == "table" and bp.no_download == true)
+    or vim.env.COACH_PLANE_MODE == "1"
+    or vim.env.NVIM_NO_DOWNLOAD == "1"
+    or vim.env.NVIM_OFFLINE == "1"
   -- 2. Active Coach mode & rules catalog
   local ok_rules, rules = pcall(require, "coach.rules")
   if ok_rules then
@@ -123,31 +158,35 @@ function M.check()
   -- 5. Laya /health (GET only, checks HTTP 200 + status == "ok", reports device/threads)
   local ok_s1, s1 = pcall(require, "utils.system1")
   local laya_url = (ok_s1 and s1.get_url and s1.get_url()) or (vim.env.COACH_LAYA_URL or "http://127.0.0.1:8720")
-  local laya_code, laya_body, laya_err = bounded_http_get(laya_url .. "/health")
-  if laya_code == 200 and laya_body then
-    local ok_j, data = pcall(vim.json.decode, laya_body)
-    if ok_j and type(data) == "table" and data.status == "ok" then
-      health.ok(
+  if offline_mode then
+    health.info(string.format("Laya /health (%s): probe skipped (offline / no-download mode)", laya_url))
+  else
+    local laya_code, laya_body, laya_err = bounded_http_get(laya_url .. "/health")
+    if laya_code == 200 and laya_body then
+      local ok_j, data = pcall(vim.json.decode, laya_body)
+      if ok_j and type(data) == "table" and data.status == "ok" then
+        health.ok(
+          string.format(
+            "Laya /health (%s): status=%s, device=%s, threads=%s, default_model=%s",
+            laya_url,
+            tostring(data.status),
+            tostring(data.device or "?"),
+            tostring(data.threads or "?"),
+            tostring(data.default_model or "?")
+          )
+        )
+      else
+        health.warn(string.format("Laya /health (%s): HTTP 200 but unexpected payload", laya_url))
+      end
+    else
+      health.warn(
         string.format(
-          "Laya /health (%s): status=%s, device=%s, threads=%s, default_model=%s",
+          "Laya /health (%s): offline (%s) — Tier 0/1 local coaching still works",
           laya_url,
-          tostring(data.status),
-          tostring(data.device or "?"),
-          tostring(data.threads or "?"),
-          tostring(data.default_model or "?")
+          tostring(laya_err or ("HTTP " .. tostring(laya_code)))
         )
       )
-    else
-      health.warn(string.format("Laya /health (%s): HTTP 200 but unexpected payload", laya_url))
     end
-  else
-    health.warn(
-      string.format(
-        "Laya /health (%s): offline (%s) — Tier 0/1 local coaching still works",
-        laya_url,
-        tostring(laya_err or ("HTTP " .. tostring(laya_code)))
-      )
-    )
   end
 
   -- 6. Study Studio bridge & reachability (COACH_TUTOR_URL, GET only)
@@ -157,42 +196,48 @@ function M.check()
     or (vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"):gsub("/+$", "")
   local has_token = (vim.env.COACH_TUTOR_TOKEN and vim.env.COACH_TUTOR_TOKEN ~= "") and "set" or "unset"
 
-  local ctx_code, ctx_body, ctx_err = bounded_http_get(tutor_url .. "/api/ide/context")
-  if ctx_code == 200 and ctx_body then
-    local ok_j, ctx = pcall(vim.json.decode, ctx_body)
-    local active = ok_j and type(ctx) == "table" and ctx.curriculum and ctx.curriculum.active
-    local ch_desc = active
-        and string.format("Book %s Ch %s (%s)", tostring(active.book), tostring(active.chapter), tostring(active.title))
-      or "ready"
-    health.ok(
-      string.format(
-        "Study Studio bridge (%s): reachable (GET /api/ide/context HTTP 200, %s, COACH_TUTOR_TOKEN: %s)",
-        tutor_url,
-        ch_desc,
-        has_token
-      )
+  if offline_mode then
+    health.info(
+      string.format("Study Studio bridge (%s): probe skipped (offline / no-download mode, COACH_TUTOR_TOKEN: %s)", tutor_url, has_token)
     )
   else
-    local root_code, _, root_err = bounded_http_get(tutor_url .. "/")
-    if root_code and root_code >= 200 and root_code < 400 then
-      health.warn(
+    local ctx_code, ctx_body, ctx_err = bounded_http_get(tutor_url .. "/api/ide/context")
+    if ctx_code == 200 and ctx_body then
+      local ok_j, ctx = pcall(vim.json.decode, ctx_body)
+      local active = ok_j and type(ctx) == "table" and ctx.curriculum and ctx.curriculum.active
+      local ch_desc = active
+          and string.format("Book %s Ch %s (%s)", tostring(active.book), tostring(active.chapter), tostring(active.title))
+        or "ready"
+      health.ok(
         string.format(
-          "Study Studio (%s): reachable (GET / HTTP %d) but GET /api/ide/context returned %s (live service not restarted yet? COACH_TUTOR_TOKEN: %s)",
+          "Study Studio bridge (%s): reachable (GET /api/ide/context HTTP 200, %s, COACH_TUTOR_TOKEN: %s)",
           tutor_url,
-          root_code,
-          tostring(ctx_err or ("HTTP " .. tostring(ctx_code))),
+          ch_desc,
           has_token
         )
       )
     else
-      health.warn(
-        string.format(
-          "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
-          tutor_url,
-          tostring(root_err or ("HTTP " .. tostring(root_code))),
-          has_token
+      local root_code, _, root_err = bounded_http_get(tutor_url .. "/")
+      if root_code and root_code >= 200 and root_code < 400 then
+        health.warn(
+          string.format(
+            "Study Studio (%s): reachable (GET / HTTP %d) but GET /api/ide/context returned %s (live service not restarted yet? COACH_TUTOR_TOKEN: %s)",
+            tutor_url,
+            root_code,
+            tostring(ctx_err or ("HTTP " .. tostring(ctx_code))),
+            has_token
+          )
         )
-      )
+      else
+        health.warn(
+          string.format(
+            "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
+            tutor_url,
+            tostring(root_err or ("HTTP " .. tostring(root_code))),
+            has_token
+          )
+        )
+      end
     end
   end
 

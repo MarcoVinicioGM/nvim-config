@@ -566,7 +566,7 @@ function M.create_env(root)
     fixtures_dir = vim.fs.joinpath(root, "tests", "fixtures"),
   }
 
-  --- Wait for an async libuv predicate using the REAL monotonic clock (never hangs under frozen fake clock).
+  --- Wait for an async libuv/vim.schedule predicate using the REAL monotonic clock (never hangs under frozen fake clock).
   function env.wait_until(predicate, timeout_ms)
     timeout_ms = timeout_ms or 500
     local deadline = clock.real_hrtime() + (timeout_ms * 1e6)
@@ -577,7 +577,11 @@ function M.create_env(root)
       if clock.real_hrtime() >= deadline then
         return false
       end
-      vim.uv.run("once")
+      vim.uv.run("nowait")
+      if predicate() then
+        return true
+      end
+      vim.wait(10, predicate, 1)
     end
   end
 

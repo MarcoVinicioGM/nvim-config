@@ -36,6 +36,16 @@ local SUITES = {
     module = "suites.baseline",
     desc = "P01: rtp, temp storage, deterministic clock, network/bootstrap guard, core requires, 0.10 API floor, study refusal",
   },
+  {
+    name = "privacy",
+    module = "suites.privacy",
+    desc = "P02: policy gating, unknown origin denial, canaries, legacy quarantine, sibling/junction/drift, credential & header isolation",
+  },
+  {
+    name = "profiles",
+    module = "suites.profiles",
+    desc = "P04: version profile selection, isolated root/lockfile, compat spec graph, no-download fallback, VeryLazy handoff, offline health",
+  },
 }
 
 local function suite_index()

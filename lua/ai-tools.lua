@@ -3,6 +3,7 @@ local ai = require("config.ai")
 local ui = require("utils.ui-helpers")
 local lsp_ctx = require("utils.lsp-context")
 local apply = require("utils.ai-apply")
+local policy = require("coach.policy")
 
 -- ==================== STATE ====================
 local buf_mgr = ui.create_buffer_manager("AI-Tools")
@@ -73,6 +74,7 @@ local function show_result(model_name, title_suffix, text, usage, req_opts)
               return
             end
             M.send_request({
+              origin = req_opts.origin,
               model = model_name,
               prompt = "CONTEXT:\n" .. text .. "\n\nFOLLOW-UP:\n" .. input,
               title = "Follow Up",
@@ -101,13 +103,21 @@ local function show_result(model_name, title_suffix, text, usage, req_opts)
 end
 
 -- ==================== REQUEST ====================
--- req = { prompt, system, model, title, temperature, max_tokens, target, open_buffer, filetype }
+-- req = { prompt, system, model, title, temperature, max_tokens, target, open_buffer, filetype, origin }
 function M.send_request(req)
+  local origin = req.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+  local auth = policy.authorize_ai_request({ origin = origin, model = req.model })
+  if not auth.allowed then
+    vim.notify("AI request blocked by policy: " .. tostring(auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    return false, auth.reason
+  end
+
   last_model = req.model or last_model
 
   local on_delta, on_finish, on_reasoning = render_streaming(req.title or "Response")
 
   ai.call_ai({
+    origin = origin,
     model = req.model,
     prompt = req.prompt,
     system = req.system,
@@ -133,9 +143,11 @@ function M.send_request(req)
         target = req.target,
         open_buffer = req.open_buffer,
         filetype = req.filetype,
+        origin = origin,
       })
     end,
   })
+  return true, nil
 end
 
 -- ==================== INTENTS ====================
@@ -321,7 +333,18 @@ function M.ask(intent, opts)
   end
 
   local function dispatch_intent()
+    local origin = policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+    local pre_auth = policy.authorize_ai_request({ origin = origin, model = opts.model or spec.model })
+    if not pre_auth.allowed then
+      vim.notify("AI request blocked by policy: " .. tostring(pre_auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+      return
+    end
     lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+      local ok_orig = policy.verify_origin(origin)
+      if not ok_orig then
+        vim.notify("AI request cancelled: buffer origin drifted.", vim.log.levels.WARN, { title = "AI Policy" })
+        return
+      end
       local ctx = gather_context(intent)
       last_context = ctx
       if impl_code then
@@ -335,6 +358,7 @@ function M.ask(intent, opts)
       end
 
       M.send_request({
+        origin = origin,
         model = opts.model or spec.model,
         prompt = prompt,
         title = spec.title,
@@ -360,7 +384,18 @@ end
 -- diagnostics, linked implementation) and tells you what you're working on.
 function M.explain_here(opts)
   local function dispatch_here()
+    local origin = policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+    local pre_auth = policy.authorize_ai_request({ origin = origin, model = "flash" })
+    if not pre_auth.allowed then
+      vim.notify("AI request blocked by policy: " .. tostring(pre_auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+      return
+    end
     lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+      local ok_orig = policy.verify_origin(origin)
+      if not ok_orig then
+        vim.notify("AI request cancelled: buffer origin drifted.", vim.log.levels.WARN, { title = "AI Policy" })
+        return
+      end
       local ctx = gather_context("explain")
       last_context = ctx
       if impl_code then
@@ -383,6 +418,7 @@ function M.explain_here(opts)
       end
 
       M.send_request({
+        origin = origin,
         model = "flash",
         prompt = prompt,
         title = "Here",

@@ -9,6 +9,8 @@
 
 local M = {}
 
+local policy = require("coach.policy")
+
 local MAX_BYTES = 10 * 1024 * 1024 -- 10 MB
 local SCHEMA_VERSION = 1
 
@@ -65,17 +67,7 @@ end
 
 function M.project_hash(root)
   local input = root or (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd()) or "unknown"
-  if vim and vim.fn and vim.fn.sha256 then
-    local ok, h = pcall(vim.fn.sha256, input)
-    if ok and type(h) == "string" then
-      return h:sub(1, 12)
-    end
-  end
-  local hash = 5381
-  for i = 1, #input do
-    hash = ((hash * 33) + input:byte(i)) % 4294967296
-  end
-  return string.format("%012x", hash)
+  return policy.project_hash(input)
 end
 
 local function make_event_id()
@@ -148,47 +140,17 @@ local function sanitize_curriculum_ref(ref)
   }
 end
 
---- Build a strictly metadata-only EventRecord (zero code, zero snippets, zero paths).
+--- Build a strictly metadata-only EventRecord (zero code, zero snippets, zero paths, zero nested free text).
 function M.build_record(fields)
   fields = fields or {}
-  local rec = {
-    schema_version = SCHEMA_VERSION,
-    event_id = fields.event_id or make_event_id(),
-    ts = fields.ts or os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    ts_epoch = fields.ts_epoch or os.time(),
-    host = fields.host or host_tag(),
-    project_hash = fields.project_hash or M.project_hash(fields.project_root),
-    mode = (fields.mode == "study" or fields.mode == "work") and fields.mode or "work",
-    event_type = fields.event_type or "nudge_shown",
-    rule_id = tostring(fields.rule_id or "UNKNOWN"):sub(1, 64),
-    habit_category = tostring(fields.habit_category or "general"):sub(1, 32),
-    curriculum_ref = sanitize_curriculum_ref(fields.curriculum_ref),
-    blind_spot_match = fields.blind_spot_match == true,
-    level = tonumber(fields.level) or 0,
-    max_level_viewed = tonumber(fields.max_level_viewed) or tonumber(fields.level) or 0,
-    outcome = fields.outcome and tostring(fields.outcome):sub(1, 32) or nil,
-    self_explained = fields.self_explained == true,
-    time_to_fix_sec = tonumber(fields.time_to_fix_sec),
-    bypassed_ladder = fields.bypassed_ladder == true or fields.event_type == "bypassed_ladder",
-    llm_tier = tostring(fields.llm_tier or "none"):sub(1, 16),
-    cost_usd = tonumber(fields.cost_usd) or 0.0,
+  local defaults = {
+    event_id = make_event_id(),
+    ts = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    ts_epoch = os.time(),
+    host = host_tag(),
+    project_hash = M.project_hash(fields.project_root),
   }
-  if fields.cached ~= nil then
-    rec.cached = fields.cached == true
-  end
-  if fields.hunk_count ~= nil then
-    rec.hunk_count = tonumber(fields.hunk_count)
-  end
-  if fields.finding_count ~= nil then
-    rec.finding_count = tonumber(fields.finding_count)
-  end
-  if fields.failure_streak ~= nil then
-    rec.failure_streak = tonumber(fields.failure_streak)
-  end
-  if fields.unlocked ~= nil then
-    rec.unlocked = fields.unlocked == true
-  end
-  return rec
+  return policy.sanitize_new_event(fields, defaults)
 end
 
 --- Append an event asynchronously via vim.uv (falls back gracefully if uv unavailable).

@@ -1,16 +1,13 @@
 -- utils/system1.lua
 -- System 1 layer: local typed decisions via the optional CPU Laya HTTP server.
--- Default URL: COACH_LAYA_URL or http://127.0.0.1:8720.
--- Real FastAPI contract (verified live against 127.0.0.1:8720):
---   GET  /health -> HTTP 200 + {"status":"ok","loaded_models":[...],"device":"cpu","threads":4,"default_model":"english"}
---   POST /decide -> {"question":..., "options":..., "state":..., "task":..., "model":...}
---                -> {"label":..., "confidence":..., "latency_ms":..., "task":..., "probabilities":{...}, "routing":{...}, "raw":{...}, "escalate":bool}
--- Measured latency on CPU box (4 threads): ~340 ms per /decide — NEVER run synchronously or on keystroke/TextChanged;
--- debounce >=800 ms or trigger on explicit user action only, with a hard 1500 ms timeout and Tier 0/1 fallback.
--- Hardened: 30s TTL circuit breaker, immediate invalidation on failure, 100% async via plenary.curl
--- (with async vim.system curl fallback when plenary is absent), OS-agnostic.
+-- Gated by coach/policy.lua (v4 P02): denies unknown/employer/study/drifted origins,
+-- restricts destination to approved loopback only, strips bearer headers, disables
+-- redirects, and passes JSON bodies via stdin (never argv).
+-- (Scheduled for removal in P03.)
 
 local M = {}
+
+local policy = require("coach.policy")
 
 local DEFAULT_URL = "http://127.0.0.1:8720"
 local HEALTH_TTL_SEC = 30
@@ -22,7 +19,7 @@ local state = {
   healthy = nil, -- true | false | nil (unknown)
   checked_at = 0,
   last_error = nil,
-  health_info = nil, -- { status, device, threads, default_model, loaded_models }
+  health_info = nil,
 }
 
 local function normalize_url(url)
@@ -50,7 +47,7 @@ local function json_decode(str)
 end
 
 --- Async HTTP helper: prefers plenary.curl; falls back to async vim.system({"curl", ...})
---- so headless/minimal sessions work without blocking the main loop.
+--- passing request bodies via stdin (never argv) and disabling redirects.
 local function http_request(method, url, opts, on_done)
   opts = opts or {}
   local timeout_ms = opts.timeout or DECIDE_TIMEOUT_MS
@@ -71,6 +68,7 @@ local function http_request(method, url, opts, on_done)
       timeout = timeout_ms,
       headers = opts.headers,
       body = opts.body,
+      raw = { "--max-redirs", "0" },
       callback = vim.schedule_wrap(function(response)
         if not response then
           finish(nil, nil, "no response")
@@ -103,6 +101,8 @@ local function http_request(method, url, opts, on_done)
   local cmd = {
     "curl",
     "-sS",
+    "--max-redirs",
+    "0",
     "--max-time",
     timeout_sec,
     "--connect-timeout",
@@ -112,22 +112,22 @@ local function http_request(method, url, opts, on_done)
     "-w",
     marker .. "%{http_code}",
   }
-  if opts.headers then
-    for k, v in pairs(opts.headers) do
-      table.insert(cmd, "-H")
-      table.insert(cmd, k .. ": " .. v)
-    end
+  if method == "POST" then
+    table.insert(cmd, "-H")
+    table.insert(cmd, "Content-Type: application/json")
   end
+  local sys_opts = { text = true }
   if opts.body then
-    table.insert(cmd, "--data-raw")
-    table.insert(cmd, opts.body)
+    table.insert(cmd, "--data-binary")
+    table.insert(cmd, "@-")
+    sys_opts.stdin = opts.body
   end
   table.insert(cmd, url)
 
   local ok_sys, sys_err = pcall(
     vim.system,
     cmd,
-    { text = true },
+    sys_opts,
     vim.schedule_wrap(function(obj)
       if not obj or obj.code ~= 0 then
         local msg = (obj and obj.stderr and obj.stderr ~= "") and vim.trim(obj.stderr) or "curl failed"
@@ -158,11 +158,15 @@ function M.get_url()
   if state.url then
     return state.url
   end
-  return normalize_url(vim.env.COACH_LAYA_URL)
+  return normalize_url(policy.get_setting("COACH_LAYA_URL"))
 end
 
 function M.set_url(url)
-  state.url = normalize_url(url)
+  if url == nil or url == "" then
+    state.url = nil
+  else
+    state.url = normalize_url(url)
+  end
   M.invalidate()
 end
 
@@ -192,8 +196,28 @@ function M.status()
   }
 end
 
-local function health_probe(cb)
-  http_request("GET", M.get_url() .. "/health", { timeout = HEALTH_TIMEOUT_MS }, function(status, body, err)
+local function health_probe(cb, opts)
+  opts = opts or {}
+  local auth = policy.authorize_classifier_request({
+    base_url = M.get_url(),
+    endpoint_path = "/health",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+    mode = opts.mode,
+    carries_source = opts.carries_source,
+  })
+  if not auth.allowed then
+    state.healthy = false
+    state.checked_at = os.time()
+    state.last_error = "classifier_blocked:" .. tostring(auth.reason)
+    state.health_info = nil
+    cb(false, state.last_error)
+    return
+  end
+
+  http_request("GET", auth.url, { timeout = HEALTH_TIMEOUT_MS }, function(status, body, err)
     if err or status ~= 200 then
       state.healthy = false
       state.checked_at = os.time()
@@ -225,23 +249,37 @@ local function health_probe(cb)
   end)
 end
 
-function M.available(cb)
+function M.available(cb, opts)
+  opts = opts or {}
+  local auth = policy.authorize_classifier_request({
+    base_url = M.get_url(),
+    endpoint_path = "/health",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+    mode = opts.mode,
+    carries_source = opts.carries_source,
+  })
+  if not auth.allowed then
+    cb(false, "classifier_blocked:" .. tostring(auth.reason))
+    return
+  end
+
   local now = os.time()
   if state.healthy ~= nil and (now - state.checked_at) < HEALTH_TTL_SEC then
     cb(state.healthy, state.last_error)
     return
   end
-  health_probe(cb)
+  health_probe(cb, opts)
 end
 
 --- Extract { label, confidence } from either a /decide response, a probability map, or a string.
 function M.extract_choice(answer)
   if type(answer) == "table" then
-    -- Direct /decide response shape
     if answer.label ~= nil and type(answer.confidence) == "number" then
       return { label = tostring(answer.label), confidence = answer.confidence }
     end
-    -- Probability map shape: { optA = 0.71, optB = 0.29 }
     local label, conf = nil, -1
     for k, v in pairs(answer) do
       if type(v) == "number" and v > conf then
@@ -259,26 +297,43 @@ end
 
 -- ==================== PRIMARY PRIMITIVE: POST /decide ====================
 
---- Call Laya POST /decide asynchronously.
---- opts = {
----   question = "<instruction/question text>", -- required
----   options  = { "labelA", "labelB" } | { key = "desc" } | nil,
----   state    = "<text>" | { ... } | [ ... ] | nil,
----   task     = "choice" | "score" | "noul" | nil,
----   model    = "english" | "multilingual" | "typed-decisions" | nil,
----   timeout_ms = 1500,
---- }
---- cb(response_table, err_or_nil)
---- response_table keys: label, confidence, latency_ms, task, probabilities, routing, raw, escalate
 function M.decide(opts, cb)
   if type(opts) ~= "table" or not opts.question or opts.question == "" then
     cb(nil, "decide requires opts.question")
     return
   end
 
+  -- Gate BEFORE health probe or any outbound request.
+  local auth = policy.authorize_classifier_request({
+    base_url = M.get_url(),
+    endpoint_path = "/decide",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+    mode = opts.mode,
+    carries_source = true,
+  })
+  if not auth.allowed then
+    cb(nil, "classifier_blocked:" .. tostring(auth.reason))
+    return
+  end
+
   M.available(function(ok, avail_err)
     if not ok then
       cb(nil, avail_err or state.last_error or "laya offline")
+      return
+    end
+
+    -- Re-verify origin & destination after async health check (catches root drift).
+    local reauth = policy.authorize_classifier_request({
+      base_url = M.get_url(),
+      endpoint_path = "/decide",
+      origin = auth.origin,
+      carries_source = true,
+    })
+    if not reauth.allowed then
+      cb(nil, "classifier_blocked:" .. tostring(reauth.reason))
       return
     end
 
@@ -304,9 +359,9 @@ function M.decide(opts, cb)
       return
     end
 
-    http_request("POST", M.get_url() .. "/decide", {
+    http_request("POST", reauth.url, {
       body = body,
-      headers = { ["Content-Type"] = "application/json" },
+      headers = reauth.headers,
       timeout = opts.timeout_ms or DECIDE_TIMEOUT_MS,
     }, function(status, resp_body, err)
       if err or status ~= 200 then
@@ -325,7 +380,7 @@ function M.decide(opts, cb)
 
       cb(data, nil)
     end)
-  end)
+  end, { origin = auth.origin, carries_source = true })
 end
 
 -- ==================== LEGACY COMPATIBILITY OVER /decide ====================
@@ -335,18 +390,30 @@ local function normalize_task(raw_task, options)
     return raw_task
   end
   if options == nil then
-    return nil -- server auto-detects noul
+    return nil
   end
   return "choice"
 end
 
---- Legacy multi-question adapter over POST /decide.
---- Translates questions = { key = { type = "choice"|"score"|"noul", instructions/question = "...", criteria/options = {...} } }
---- into SEQUENTIAL /decide calls (never parallel-blasting the CPU box).
---- cb({ answers = { [key] = legacy_val }, decisions = { [key] = raw_decide_resp } }, err)
-function M.predict(state_text, questions, cb)
+function M.predict(state_text, questions, cb, opts)
+  opts = opts or {}
   if type(questions) ~= "table" then
     cb(nil, "questions table required")
+    return
+  end
+
+  local auth = policy.authorize_classifier_request({
+    base_url = M.get_url(),
+    endpoint_path = "/decide",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+    mode = opts.mode,
+    carries_source = true,
+  })
+  if not auth.allowed then
+    cb(nil, "classifier_blocked:" .. tostring(auth.reason))
     return
   end
 
@@ -392,6 +459,7 @@ function M.predict(state_text, questions, cb)
       task = task,
       model = spec.model,
       timeout_ms = spec.timeout_ms,
+      origin = auth.origin,
     }, function(res, err)
       if not res then
         cb(nil, err or ("decide failed for " .. tostring(key)))
@@ -418,8 +486,6 @@ function M.predict(state_text, questions, cb)
   run_next()
 end
 
---- Convenience single-choice call over POST /decide.
---- cb({ label = ..., confidence = ..., latency_ms = ..., probabilities = ..., escalate = ... }, err)
 function M.choice(state_text, spec, cb)
   spec = spec or {}
   local options = spec.options or spec.criteria
@@ -431,6 +497,11 @@ function M.choice(state_text, spec, cb)
     task = normalize_task(spec.task or spec.type or "choice", options),
     model = spec.model,
     timeout_ms = spec.timeout_ms,
+    origin = spec.origin,
+    bufnr = spec.bufnr,
+    path = spec.path,
+    project_root = spec.project_root,
+    mode = spec.mode,
   }, function(res, err)
     if not res then
       cb(nil, err)
@@ -454,7 +525,7 @@ end
 
 pcall(vim.api.nvim_create_user_command, "AILayaStatus", function()
   M.reset()
-  M.available(function(ok)
+  M.available(function(ok, err)
     if ok then
       local info = state.health_info or {}
       vim.notify(
@@ -470,9 +541,9 @@ pcall(vim.api.nvim_create_user_command, "AILayaStatus", function()
     else
       vim.notify(
         string.format(
-          "System 1 (Laya): offline at %s (%s). Set COACH_LAYA_URL or run without Laya (Tier 0/1 works offline).",
+          "System 1 (Laya): unavailable at %s (%s). Tier 0/1 works offline.",
           M.get_url(),
-          state.last_error or "unreachable"
+          err or state.last_error or "unreachable"
         ),
         vim.log.levels.WARN
       )

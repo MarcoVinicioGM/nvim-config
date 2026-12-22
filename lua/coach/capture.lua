@@ -11,6 +11,7 @@ local M = {}
 
 local ledger = require("coach.ledger")
 local ladder = require("coach.ladder")
+local policy = require("coach.policy")
 
 local LSP_TIMEOUT_MS = 800
 
@@ -473,16 +474,63 @@ end
 
 local function finalize_capture(symbol, signature, def_info, opts)
   opts = opts or {}
-  local project_root = opts.project_root
-  local ref = opts.curriculum_ref or M.lookup_curriculum(symbol, signature)
+  local auth = policy.authorize_capture({
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    if opts.silent ~= true then
+      vim.notify(
+        "Coach Capture: blocked by policy (" .. tostring(auth.reason) .. ")",
+        vim.log.levels.INFO,
+        { title = "Coach Capture" }
+      )
+    end
+    if opts.on_done then
+      opts.on_done(nil, auth.reason)
+    end
+    return nil, auth.reason
+  end
+
+  local project_root = (auth.origin and auth.origin.canonical_root) or opts.project_root
+  local catalog = policy.resolve_catalog_symbol(symbol, signature)
+  if not catalog and opts.rule_id then
+    catalog = policy.resolve_catalog_symbol(opts.rule_id, nil)
+  end
+  if not catalog or not policy.is_valid_catalog_symbol(catalog.symbol) then
+    local reason = "unmapped_concept"
+    if opts.silent ~= true then
+      vim.notify(
+        "Coach Capture: unrecognized symbol — map to a catalog concept before recording (zero raw source persisted).",
+        vim.log.levels.INFO,
+        { title = "Coach Capture" }
+      )
+    end
+    if opts.on_done then
+      opts.on_done(nil, reason)
+    end
+    return nil, reason
+  end
+
+  local raw_ref = opts.curriculum_ref or (catalog.book and catalog.chapter and { book = catalog.book, chapter = catalog.chapter }) or M.lookup_curriculum(catalog.symbol, nil)
+  local ref = nil
+  if type(raw_ref) == "table" and tonumber(raw_ref.book) and tonumber(raw_ref.chapter) then
+    ref = {
+      book = math.floor(tonumber(raw_ref.book)),
+      chapter = math.floor(tonumber(raw_ref.chapter)),
+    }
+  end
+  local ref_label = (catalog and catalog.label) or (type(raw_ref) == "table" and raw_ref.label) or "curriculum"
   local unlocked = M.is_chapter_unlocked(ref, project_root)
-  local mode = ladder.get_mode()
+  local mode = (auth.origin and auth.origin.mode) or ladder.get_mode()
 
   -- Record strictly metadata-only telemetry event in coach.ledger
   local rec = ledger.record({
     mode = mode,
     event_type = "concept_captured",
-    rule_id = opts.rule_id or "CONCEPT",
+    rule_id = (opts.rule_id and policy.is_valid_rule_id(opts.rule_id)) and opts.rule_id or "CONCEPT",
     habit_category = opts.habit_category or "general",
     curriculum_ref = ref,
     level = 0,
@@ -491,25 +539,33 @@ local function finalize_capture(symbol, signature, def_info, opts)
     project_root = project_root,
   })
 
-  -- Append to local concept_inbox.jsonl (symbol + signature + chapter ref, zero source paths/snippets)
-  local entry = {
+  -- Strictly metadata-only catalog concept record: ZERO raw selection, ZERO signature, ZERO note, ZERO nested extras.
+  local candidate = {
     schema_version = 1,
     event_id = rec and rec.event_id or ("cap-" .. tostring(os.time())),
     ts = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    project_hash = ledger.project_hash(project_root),
+    project_hash = policy.project_hash(project_root),
     mode = mode,
-    symbol = tostring(symbol):sub(1, 80),
-    signature = signature and tostring(signature):sub(1, 140) or nil,
-    has_definition = def_info and def_info.has_definition or false,
-    curriculum_ref = ref and { book = ref.book, chapter = ref.chapter } or nil,
-    unlocked = unlocked,
+    symbol = catalog.symbol,
+    has_definition = (def_info and def_info.has_definition) == true,
+    curriculum_ref = ref,
+    unlocked = unlocked == true,
     spoiler_guarded = ref ~= nil and not unlocked,
     status = "pending",
   }
+
+  local ok_val, val_err, entry = policy.validate_concept_record(candidate)
+  if not ok_val or not entry then
+    if opts.on_done then
+      opts.on_done(nil, val_err or "invalid_concept_record")
+    end
+    return nil, val_err or "invalid_concept_record"
+  end
+
   append_inbox(entry)
   local ok_b, bridge = pcall(require, "coach.bridge")
   if ok_b and bridge.notify_concept_captured then
-    pcall(bridge.notify_concept_captured)
+    pcall(bridge.notify_concept_captured, auth.origin)
   end
 
   -- Notify cleanly WITHOUT opening a floating window; never spoil unchecked chapters!
@@ -521,7 +577,7 @@ local function finalize_capture(symbol, signature, def_info, opts)
         entry.symbol,
         ref.book,
         ref.chapter,
-        ref.label or "curriculum"
+        ref_label
       )
     else
       msg = string.format(
@@ -541,7 +597,7 @@ local function finalize_capture(symbol, signature, def_info, opts)
   if opts.on_done then
     opts.on_done(entry, msg)
   end
-  return entry
+  return entry, nil
 end
 
 --- Capture a known symbol directly (pure/offline-friendly entrypoint).
@@ -552,7 +608,7 @@ function M.capture_symbol(symbol, opts)
     if opts.silent ~= true then
       vim.notify("Coach: place cursor on a symbol to capture.", vim.log.levels.INFO, { title = "Coach Capture" })
     end
-    return nil
+    return nil, "empty_symbol"
   end
   return finalize_capture(symbol, opts.signature, opts.def_info, opts)
 end
@@ -560,13 +616,14 @@ end
 --- Capture a rule from an active Socratic card (`[k]`).
 function M.capture_rule(rule, ep)
   if not rule then
-    return nil
+    return nil, "missing_rule"
   end
-  return finalize_capture(rule.id, rule.title, nil, {
+  return finalize_capture(rule.id, nil, nil, {
     rule_id = rule.id,
     habit_category = rule.habit,
     curriculum_ref = rule.curriculum_ref,
     project_root = ep and ep.project_root or nil,
+    bufnr = ep and ep.bufnr or nil,
     silent = true,
   })
 end
@@ -595,31 +652,54 @@ local function extract_symbol_from_cursor()
   return vim.fn.expand("<cword>")
 end
 
---- Capture symbol at cursor (<leader>mk): queries LSP hover & definition via
---- vim.lsp.buf_request_all (handling LocationLink), respects spoiler guard,
---- appends to concept_inbox.jsonl, and notifies without opening a float.
+--- Capture symbol at cursor (<leader>mk): captures & validates origin before LSP,
+--- resolves strictly to a fixed catalog symbol, never persists raw selection/signature/note.
 function M.capture_at_cursor(opts)
   opts = opts or {}
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
-  local symbol = opts.symbol or extract_symbol_from_cursor()
-  if not symbol or vim.trim(symbol) == "" then
-    vim.notify("Coach: place cursor on a symbol to capture.", vim.log.levels.INFO, { title = "Coach Capture" })
-    return
+
+  -- Capture origin BEFORE any async LSP request.
+  local origin = opts.origin or policy.capture_origin({
+    bufnr = bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  local pre_auth = policy.authorize_capture({ origin = origin })
+  if not pre_auth.allowed then
+    if opts.silent ~= true then
+      vim.notify(
+        "Coach Capture: blocked by policy (" .. tostring(pre_auth.reason) .. ")",
+        vim.log.levels.INFO,
+        { title = "Coach Capture" }
+      )
+    end
+    if opts.on_done then
+      opts.on_done(nil, pre_auth.reason)
+    end
+    return nil, pre_auth.reason
   end
 
-  local project_root = opts.project_root
-  if not project_root and vim.fs and vim.fs.root then
-    local ok, r = pcall(vim.fs.root, bufnr, { ".git", ".sln", ".csproj", "CURRICULUM.md" })
-    if ok then
-      project_root = r
+  local symbol = opts.symbol or extract_symbol_from_cursor()
+  if not symbol or vim.trim(symbol) == "" then
+    if opts.silent ~= true then
+      vim.notify("Coach: place cursor on a symbol to capture.", vim.log.levels.INFO, { title = "Coach Capture" })
     end
+    if opts.on_done then
+      opts.on_done(nil, "empty_symbol")
+    end
+    return nil, "empty_symbol"
   end
-  project_root = project_root or vim.fn.getcwd()
+
+  local project_root = origin.canonical_root or opts.project_root
 
   local clients = (vim.lsp and vim.lsp.get_clients) and vim.lsp.get_clients({ bufnr = bufnr }) or {}
   if #clients == 0 or not (vim.lsp and vim.lsp.buf_request_all) then
-    finalize_capture(symbol, nil, nil, { project_root = project_root, on_done = opts.on_done, silent = opts.silent })
-    return
+    return finalize_capture(symbol, nil, nil, {
+      origin = origin,
+      project_root = project_root,
+      on_done = opts.on_done,
+      silent = opts.silent,
+    })
   end
 
   local params = vim.lsp.util.make_position_params(0, clients[1].offset_encoding or "utf-16")
@@ -641,7 +721,9 @@ function M.capture_at_cursor(opts)
       end)
       timer = nil
     end
+    -- Re-verify captured origin inside finalize_capture (cancels on root drift).
     finalize_capture(symbol, hover_sig, def_info, {
+      origin = origin,
       project_root = project_root,
       on_done = opts.on_done,
       silent = opts.silent,

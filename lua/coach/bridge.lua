@@ -1,16 +1,21 @@
 -- coach/bridge.lua
--- Phase 4: Async Neovim <-> C# Study Studio HTTP bridge.
+-- Async Neovim <-> C# Study Studio HTTP bridge (v4 P02 policy-gated).
 -- Design invariants:
---   * Never blocks the Neovim main loop (100% async plenary.curl with async vim.system curl fallback).
---   * Hard 1500 ms HTTP timeout; offline = queue locally and move on, zero errors/popups/slowdowns.
---   * Optional bearer auth via COACH_TUTOR_TOKEN (never echoed, never logged).
---   * Strictly metadata-only telemetry (zero source code, snippets, diff text, or absolute paths).
---   * Persistent spool cursor in stdpath("data")/coach/sync-state.json for idempotent replay.
---   * Cached tutor context in stdpath("data")/coach/tutor-snapshot.json with 15-minute (900s) TTL.
+--   * Loads isolated settings via coach/policy.lua independent of AI plugin load order; shell wins.
+--   * Gates EVERY request through coach/policy.lua before HTTP (denies unknown/employer/unresolved
+--     origins, plane mode, non-HTTPS remote URLs, and forbidden Prove/formal routes).
+--   * Quarantines legacy free-text rows (signature, note, free-form request, non-catalog symbols,
+--     nested extra fields) locally under quarantine/ before any network operation; never deletes
+--     legacy files and never transmits quarantined records.
+--   * Isolates headers: only the exact validated Studio origin gets COACH_TUTOR_TOKEN on POST;
+--     never forwards OPENROUTER_API_KEY; disables redirects; keeps headers & bodies out of argv.
+--   * Strips free text and coach_mode_hint from GET /api/ide/context responses on receipt.
+--   * Uses random per-installation client_id (never machine hostname).
 
 local M = {}
 
 local ledger = require("coach.ledger")
+local policy = require("coach.policy")
 
 M.config = {
   default_url = "http://127.0.0.1:8850",
@@ -27,50 +32,6 @@ local state = {
   flushing_events = false,
   flushing_concepts = false,
   flushing_handoffs = false,
-}
-
-local ALLOWED_EVENT_KEYS = {
-  schema_version = true,
-  event_id = true,
-  ts = true,
-  ts_epoch = true,
-  host = true,
-  project_hash = true,
-  mode = true,
-  event_type = true,
-  rule_id = true,
-  habit_category = true,
-  curriculum_ref = true,
-  blind_spot_match = true,
-  level = true,
-  max_level_viewed = true,
-  outcome = true,
-  self_explained = true,
-  time_to_fix_sec = true,
-  bypassed_ladder = true,
-  llm_tier = true,
-  cost_usd = true,
-  cached = true,
-  hunk_count = true,
-  finding_count = true,
-  failure_streak = true,
-  unlocked = true,
-}
-
-local ALLOWED_CONCEPT_KEYS = {
-  schema_version = true,
-  event_id = true,
-  ts = true,
-  project_hash = true,
-  mode = true,
-  symbol = true,
-  signature = true,
-  note = true,
-  has_definition = true,
-  curriculum_ref = true,
-  unlocked = true,
-  spoiler_guarded = true,
-  status = true,
 }
 
 local function join_path(...)
@@ -117,31 +78,11 @@ local function ensure_dir(dir)
 end
 
 local function client_id()
-  local host = "nvim"
-  if vim and vim.uv and vim.uv.os_gethostname then
-    local ok, h = pcall(vim.uv.os_gethostname)
-    if ok and type(h) == "string" and h ~= "" then
-      host = h:gsub("[^%w._-]", ""):sub(1, 32)
-    end
-  end
-  return "nvim-" .. host
+  return policy.installation_id(M.get_data_dir())
 end
 
 local function get_bearer_token()
-  local tok = vim and vim.env and vim.env.COACH_TUTOR_TOKEN
-  if type(tok) == "string" and tok ~= "" then
-    return tok
-  end
-  return nil
-end
-
-local function post_headers()
-  local headers = { ["Content-Type"] = "application/json" }
-  local tok = get_bearer_token()
-  if tok then
-    headers["Authorization"] = "Bearer " .. tok
-  end
-  return headers
+  return policy.get_setting("COACH_TUTOR_TOKEN")
 end
 
 -- ==================== PUBLIC CONFIG & PATHS ====================
@@ -150,7 +91,8 @@ function M.get_url()
   if state.url_override then
     return state.url_override
   end
-  return normalize_url(vim and vim.env and vim.env.COACH_TUTOR_URL)
+  policy.load_settings()
+  return normalize_url(policy.get_setting("COACH_TUTOR_URL"))
 end
 
 function M.set_url(url)
@@ -170,6 +112,10 @@ end
 
 function M.set_data_dir(dir)
   state.data_dir_override = dir
+end
+
+function M.get_quarantine_dir()
+  return join_path(M.get_data_dir(), "quarantine")
 end
 
 function M.get_sync_state_path()
@@ -209,7 +155,85 @@ function M.get_handoffs_path()
   return join_path(M.get_data_dir(), "pending_diff_reviews.jsonl")
 end
 
--- ==================== ASYNC HTTP TRANSPORT (1500ms TIMEOUT) ====================
+-- ==================== QUARANTINE FOR LEGACY FREE TEXT ====================
+
+local function quarantine_raw_line(queue_name, raw_line, reason)
+  local qdir = M.get_quarantine_dir()
+  ensure_dir(qdir)
+  local qpath = join_path(qdir, tostring(queue_name or "legacy") .. ".quarantine.jsonl")
+  local wrapper = {
+    quarantined_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    reason = tostring(reason or "invalid_record"):sub(1, 64),
+    raw = raw_line,
+  }
+  local ok_enc, encoded = json_encode(wrapper)
+  local f = io.open(qpath, "a")
+  if f then
+    if ok_enc then
+      f:write(encoded .. "\n")
+    else
+      f:write(tostring(raw_line) .. "\n")
+    end
+    f:close()
+    return true
+  end
+  return false
+end
+
+-- ==================== ASYNC HTTP TRANSPORT (1500ms TIMEOUT, ZERO ARGV SECRETS) ====================
+
+local function write_private_header_file(headers)
+  if type(headers) ~= "table" or next(headers) == nil then
+    return nil
+  end
+  local lines = {}
+  for k, v in pairs(headers) do
+    local sk = tostring(k):gsub("[\r\n]", "")
+    local sv = tostring(v):gsub("[\r\n]", "")
+    table.insert(lines, sk .. ": " .. sv)
+  end
+  table.sort(lines)
+  local content = table.concat(lines, "\n") .. "\n"
+
+  local path = vim.fn.tempname() .. ".hdr"
+  local uv = vim and vim.uv
+  if uv and uv.fs_open and uv.fs_write and uv.fs_close then
+    local fd = uv.fs_open(path, "w", 384) -- 0600 owner read/write only
+    if not fd then
+      return nil
+    end
+    uv.fs_write(fd, content, 0)
+    uv.fs_close(fd)
+    return path
+  end
+
+  local f = io.open(path, "w")
+  if not f then
+    return nil
+  end
+  f:write(content)
+  f:close()
+  return path
+end
+
+local function cleanup_temp_file(path)
+  if path and path ~= "" then
+    pcall(os.remove, path)
+  end
+end
+
+local function redact_transport_error(err)
+  local s = tostring(err or "unreachable")
+  local tok = get_bearer_token()
+  if tok and tok ~= "" then
+    s = s:gsub(vim.pesc(tok), "[REDACTED]")
+  end
+  local okey = policy.get_setting("OPENROUTER_API_KEY")
+  if okey and okey ~= "" then
+    s = s:gsub(vim.pesc(okey), "[REDACTED]")
+  end
+  return s
+end
 
 local function http_request(method, url, opts, on_done)
   opts = opts or {}
@@ -223,7 +247,7 @@ local function http_request(method, url, opts, on_done)
         return
       end
       done = true
-      on_done(status, body, err)
+      on_done(status, body, err and redact_transport_error(err) or nil)
     end
 
     local fn = (method == "POST") and curl.post or curl.get
@@ -231,6 +255,7 @@ local function http_request(method, url, opts, on_done)
       timeout = timeout_ms,
       headers = opts.headers,
       body = opts.body,
+      raw = { "--max-redirs", "0" },
       callback = vim.schedule_wrap(function(response)
         if not response then
           finish(nil, nil, "no response")
@@ -263,6 +288,8 @@ local function http_request(method, url, opts, on_done)
   local cmd = {
     "curl",
     "-sS",
+    "--max-redirs",
+    "0",
     "--max-time",
     timeout_sec,
     "--connect-timeout",
@@ -272,26 +299,31 @@ local function http_request(method, url, opts, on_done)
     "-w",
     marker .. "%{http_code}",
   }
-  if opts.headers then
-    for k, v in pairs(opts.headers) do
-      table.insert(cmd, "-H")
-      table.insert(cmd, k .. ": " .. v)
-    end
+
+  -- NEVER put Authorization headers or request bodies into argv.
+  local hdr_file = write_private_header_file(opts.headers)
+  if hdr_file then
+    table.insert(cmd, "-H")
+    table.insert(cmd, "@" .. hdr_file)
   end
+
+  local sys_opts = { text = true }
   if opts.body then
-    table.insert(cmd, "--data-raw")
-    table.insert(cmd, opts.body)
+    table.insert(cmd, "--data-binary")
+    table.insert(cmd, "@-")
+    sys_opts.stdin = opts.body
   end
   table.insert(cmd, url)
 
   local ok_sys, sys_err = pcall(
     vim.system,
     cmd,
-    { text = true },
+    sys_opts,
     vim.schedule_wrap(function(obj)
+      cleanup_temp_file(hdr_file)
       if not obj or obj.code ~= 0 then
         local msg = (obj and obj.stderr and obj.stderr ~= "") and vim.trim(obj.stderr) or "unreachable"
-        on_done(nil, nil, msg)
+        on_done(nil, nil, redact_transport_error(msg))
         return
       end
       local out = obj.stdout or ""
@@ -306,8 +338,9 @@ local function http_request(method, url, opts, on_done)
     end)
   )
   if not ok_sys then
+    cleanup_temp_file(hdr_file)
     vim.schedule(function()
-      on_done(nil, nil, tostring(sys_err))
+      on_done(nil, nil, redact_transport_error(sys_err))
     end)
   end
 end
@@ -319,6 +352,9 @@ local function default_sync_state()
     byte_offset = 0,
     concepts_byte_offset = 0,
     handoffs_byte_offset = 0,
+    quarantined_events = 0,
+    quarantined_concepts = 0,
+    quarantined_handoffs = 0,
     last_sync_ts = nil,
     last_sync_epoch = 0,
     last_error = nil,
@@ -339,6 +375,9 @@ function M.read_sync_state()
     st.byte_offset = math.max(0, tonumber(data.byte_offset) or 0)
     st.concepts_byte_offset = math.max(0, tonumber(data.concepts_byte_offset) or 0)
     st.handoffs_byte_offset = math.max(0, tonumber(data.handoffs_byte_offset) or 0)
+    st.quarantined_events = math.max(0, tonumber(data.quarantined_events) or 0)
+    st.quarantined_concepts = math.max(0, tonumber(data.quarantined_concepts) or 0)
+    st.quarantined_handoffs = math.max(0, tonumber(data.quarantined_handoffs) or 0)
     st.last_sync_ts = type(data.last_sync_ts) == "string" and data.last_sync_ts or nil
     st.last_sync_epoch = tonumber(data.last_sync_epoch) or 0
     st.last_error = type(data.last_error) == "string" and data.last_error or nil
@@ -373,37 +412,27 @@ function M.write_sync_state(st)
   return true
 end
 
-local function sanitize_record(rec, whitelist)
-  if type(rec) ~= "table" then
-    return nil
-  end
-  local clean = {}
-  for k, v in pairs(rec) do
-    if whitelist[k] then
-      clean[k] = v
-    end
-  end
-  return clean
-end
-
---- Read up to max_items complete newline-terminated JSONL records starting at byte_offset.
-local function read_jsonl_batch(path, byte_offset, max_items, whitelist)
+--- Read up to max_items complete validated JSONL records starting at byte_offset.
+--- Any record failing strict validation (legacy free text, forbidden keys, nested extras,
+--- non-catalog symbols) is quarantined locally and NEVER included in outbound items.
+local function read_jsonl_batch(path, byte_offset, max_items, validator, queue_name)
   local f = io.open(path, "rb")
   if not f then
-    return { items = {}, next_offset = 0, total_bytes = 0, remaining_bytes = 0 }
+    return { items = {}, quarantined = 0, next_offset = 0, total_bytes = 0, remaining_bytes = 0 }
   end
   local total_bytes = f:seek("end") or 0
   local offset = tonumber(byte_offset) or 0
   if offset < 0 or offset > total_bytes then
-    offset = 0 -- file rotated or truncated
+    offset = 0
   end
   if offset >= total_bytes then
     f:close()
-    return { items = {}, next_offset = offset, total_bytes = total_bytes, remaining_bytes = 0 }
+    return { items = {}, quarantined = 0, next_offset = offset, total_bytes = total_bytes, remaining_bytes = 0 }
   end
 
   f:seek("set", offset)
   local items = {}
+  local quarantined = 0
   local cur_offset = offset
 
   while #items < max_items do
@@ -412,21 +441,28 @@ local function read_jsonl_batch(path, byte_offset, max_items, whitelist)
       break
     end
     local after_pos = f:seek() or cur_offset
-    -- Only consume complete lines (file position moved past '\n' or hit clean EOF with valid JSON)
     local trimmed = line:gsub("\r$", "")
     if trimmed ~= "" then
       local ok, obj = json_decode(trimmed)
       if ok and type(obj) == "table" then
-        local clean = whitelist and sanitize_record(obj, whitelist) or obj
-        if clean then
-          table.insert(items, clean)
+        if validator then
+          local ok_val, reason, clean = validator(obj)
+          if ok_val and clean then
+            table.insert(items, clean)
+          else
+            quarantine_raw_line(queue_name, trimmed, reason)
+            quarantined = quarantined + 1
+          end
+        else
+          table.insert(items, obj)
         end
         cur_offset = after_pos
       elseif after_pos < total_bytes then
-        -- Malformed line in the middle of the spool: skip so cursor never stalls forever
+        quarantine_raw_line(queue_name, trimmed, "malformed_json")
+        quarantined = quarantined + 1
         cur_offset = after_pos
       else
-        -- Possible partial trailing write at EOF: do not advance past it yet
+        -- Possible partial trailing write at EOF: do not advance past it yet.
         break
       end
     else
@@ -437,6 +473,7 @@ local function read_jsonl_batch(path, byte_offset, max_items, whitelist)
   f:close()
   return {
     items = items,
+    quarantined = quarantined,
     next_offset = cur_offset,
     total_bytes = total_bytes,
     remaining_bytes = math.max(0, total_bytes - cur_offset),
@@ -489,11 +526,14 @@ function M.read_snapshot()
 end
 
 local function write_snapshot(data)
+  local sanitized = policy.sanitize_context_snapshot(data)
+  if not sanitized then
+    return false
+  end
   local path = M.get_snapshot_path()
   ensure_dir(M.get_data_dir())
-  local to_save = vim.deepcopy(data)
-  to_save._fetched_at_epoch = os.time()
-  local ok_enc, encoded = json_encode(to_save)
+  sanitized._fetched_at_epoch = os.time()
+  local ok_enc, encoded = json_encode(sanitized)
   if not ok_enc then
     return false
   end
@@ -517,11 +557,11 @@ local function write_snapshot(data)
   if ok_r and rules.reload_snapshot then
     pcall(rules.reload_snapshot)
   end
-  return true
+  return true, sanitized
 end
 
 --- Async GET /api/ide/context with 15-minute TTL cache in stdpath("data")/coach/tutor-snapshot.json.
---- Offline = silently returns cached snapshot (if any) without error or notification.
+--- Policy-gated before any network request; strips free text & coach_mode_hint on receipt.
 function M.fetch_context(opts, cb)
   if type(opts) == "function" then
     cb = opts
@@ -536,7 +576,22 @@ function M.fetch_context(opts, cb)
     return
   end
 
-  http_request("GET", M.get_url() .. "/api/ide/context", {
+  local auth = policy.authorize_bridge_request({
+    base_url = M.get_url(),
+    endpoint_path = "/api/ide/context",
+    method = "GET",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    cb(cached, "bridge_blocked:" .. tostring(auth.reason), cached ~= nil)
+    return
+  end
+
+  http_request("GET", auth.url, {
+    headers = auth.headers,
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, body, err)
     if err or status ~= 200 then
@@ -548,8 +603,12 @@ function M.fetch_context(opts, cb)
       cb(cached, "invalid /api/ide/context payload", cached ~= nil)
       return
     end
-    write_snapshot(data)
-    cb(data, nil, false)
+    local ok_w, clean = write_snapshot(data)
+    if not ok_w then
+      cb(cached, "invalid /api/ide/context payload", cached ~= nil)
+      return
+    end
+    cb(clean, nil, false)
   end)
 end
 
@@ -568,21 +627,48 @@ function M.flush_events(opts, cb)
     return
   end
 
+  -- Gate BEFORE any network request.
+  local auth = policy.authorize_bridge_request({
+    base_url = M.get_url(),
+    endpoint_path = "/api/ide/events",
+    method = "POST",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    cb({ ok = false, blocked = true, sent = 0, accepted = 0, duplicates = 0, error = auth.reason }, auth.reason)
+    return
+  end
+
   local sync_st = M.read_sync_state()
   local batch = read_jsonl_batch(
     M.get_events_path(),
     sync_st.byte_offset,
     opts.batch_size or M.config.batch_size,
-    ALLOWED_EVENT_KEYS
+    policy.validate_event_record,
+    "events"
   )
 
+  if batch.quarantined > 0 then
+    sync_st.quarantined_events = (sync_st.quarantined_events or 0) + batch.quarantined
+  end
+
   if #batch.items == 0 then
-    if batch.next_offset ~= sync_st.byte_offset then
+    if batch.next_offset ~= sync_st.byte_offset or batch.quarantined > 0 then
       sync_st.byte_offset = batch.next_offset
       M.write_sync_state(sync_st)
     end
     state.events_since_flush = 0
-    cb({ ok = true, sent = 0, accepted = 0, duplicates = 0, unsent = 0 }, nil)
+    cb({
+      ok = true,
+      sent = 0,
+      accepted = 0,
+      duplicates = 0,
+      quarantined = batch.quarantined,
+      unsent = 0,
+    }, nil)
     return
   end
 
@@ -596,13 +682,16 @@ function M.flush_events(opts, cb)
   end
 
   state.flushing_events = true
-  http_request("POST", M.get_url() .. "/api/ide/events", {
-    headers = post_headers(),
+  http_request("POST", auth.url, {
+    headers = auth.headers,
     body = body,
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, resp_body, err)
     state.flushing_events = false
     local latest = M.read_sync_state()
+    if batch.quarantined > 0 then
+      latest.quarantined_events = (latest.quarantined_events or 0) + batch.quarantined
+    end
 
     if err or status ~= 200 then
       latest.consecutive_failures = (latest.consecutive_failures or 0) + 1
@@ -615,6 +704,7 @@ function M.flush_events(opts, cb)
         sent = 0,
         accepted = 0,
         duplicates = 0,
+        quarantined = batch.quarantined,
         unsent = unsent,
         error = latest.last_error,
       }, latest.last_error)
@@ -644,6 +734,7 @@ function M.flush_events(opts, cb)
       sent = #batch.items,
       accepted = tonumber(data.accepted) or 0,
       duplicates = tonumber(data.duplicates) or 0,
+      quarantined = batch.quarantined,
       unsent = unsent,
     }, nil)
   end)
@@ -662,20 +753,46 @@ function M.flush_concepts(opts, cb)
     return
   end
 
+  local auth = policy.authorize_bridge_request({
+    base_url = M.get_url(),
+    endpoint_path = "/api/ide/concepts",
+    method = "POST",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    cb({ ok = false, blocked = true, sent = 0, accepted = 0, duplicates = 0, error = auth.reason }, auth.reason)
+    return
+  end
+
   local sync_st = M.read_sync_state()
   local batch = read_jsonl_batch(
     M.get_concepts_path(),
     sync_st.concepts_byte_offset,
     opts.batch_size or M.config.batch_size,
-    ALLOWED_CONCEPT_KEYS
+    policy.validate_concept_record,
+    "concept_inbox"
   )
 
+  if batch.quarantined > 0 then
+    sync_st.quarantined_concepts = (sync_st.quarantined_concepts or 0) + batch.quarantined
+  end
+
   if #batch.items == 0 then
-    if batch.next_offset ~= sync_st.concepts_byte_offset then
+    if batch.next_offset ~= sync_st.concepts_byte_offset or batch.quarantined > 0 then
       sync_st.concepts_byte_offset = batch.next_offset
       M.write_sync_state(sync_st)
     end
-    cb({ ok = true, sent = 0, accepted = 0, duplicates = 0, unsent = 0 }, nil)
+    cb({
+      ok = true,
+      sent = 0,
+      accepted = 0,
+      duplicates = 0,
+      quarantined = batch.quarantined,
+      unsent = 0,
+    }, nil)
     return
   end
 
@@ -689,19 +806,29 @@ function M.flush_concepts(opts, cb)
   end
 
   state.flushing_concepts = true
-  http_request("POST", M.get_url() .. "/api/ide/concepts", {
-    headers = post_headers(),
+  http_request("POST", auth.url, {
+    headers = auth.headers,
     body = body,
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, resp_body, err)
     state.flushing_concepts = false
     local latest = M.read_sync_state()
+    if batch.quarantined > 0 then
+      latest.quarantined_concepts = (latest.quarantined_concepts or 0) + batch.quarantined
+    end
 
     if err or status ~= 200 then
       latest.last_error = err or ("HTTP " .. tostring(status))
       M.write_sync_state(latest)
       local unsent = count_jsonl_after_offset(M.get_concepts_path(), latest.concepts_byte_offset)
-      cb({ ok = false, queued = true, sent = 0, unsent = unsent, error = latest.last_error }, latest.last_error)
+      cb({
+        ok = false,
+        queued = true,
+        sent = 0,
+        quarantined = batch.quarantined,
+        unsent = unsent,
+        error = latest.last_error,
+      }, latest.last_error)
       return
     end
 
@@ -723,35 +850,13 @@ function M.flush_concepts(opts, cb)
       sent = #batch.items,
       accepted = tonumber(data.accepted) or 0,
       duplicates = tonumber(data.duplicates) or 0,
+      quarantined = batch.quarantined,
       unsent = unsent,
     }, nil)
   end)
 end
 
--- ==================== DIFF HANDOFF (METADATA-ONLY) ====================
-
-local function sanitize_handoff(entry)
-  entry = entry or {}
-  local clean_rules = {}
-  if type(entry.rule_ids) == "table" then
-    for _, r in ipairs(entry.rule_ids) do
-      if type(r) == "string" and r ~= "" then
-        table.insert(clean_rules, r:sub(1, 64))
-      end
-    end
-  end
-  return {
-    schema_version = 1,
-    event_id = tostring(entry.event_id or ("diff-" .. tostring(os.time()))):sub(1, 128),
-    ts = tostring(entry.ts or os.date("!%Y-%m-%dT%H:%M:%SZ")):sub(1, 64),
-    project_hash = tostring(entry.project_hash or ""):sub(1, 32),
-    mode = (entry.mode == "study" or entry.mode == "work") and entry.mode or "work",
-    hunk_count = math.max(0, math.floor(tonumber(entry.hunk_count) or 0)),
-    finding_count = math.max(0, math.floor(tonumber(entry.finding_count) or 0)),
-    rule_ids = clean_rules,
-    request = tostring(entry.request or "review my staged C# changes"):sub(1, 240),
-  }
-end
+-- ==================== DIFF HANDOFF (METADATA-ONLY, NO FREE-FORM REQUEST) ====================
 
 local function queue_handoff_locally(payload)
   local path = M.get_handoffs_path()
@@ -770,7 +875,7 @@ local function queue_handoff_locally(payload)
 end
 
 --- Post a metadata-only diff handoff request to POST /api/ide/diff-handoff.
---- Falls back to appending to pending_diff_reviews.jsonl when offline.
+--- Policy-gated before HTTP; rejects/quarantines free-form request text and invalid fields.
 function M.post_diff_handoff(entry, opts, cb)
   if type(opts) == "function" then
     cb = opts
@@ -779,15 +884,36 @@ function M.post_diff_handoff(entry, opts, cb)
   opts = opts or {}
   cb = cb or function() end
 
-  local payload = sanitize_handoff(entry)
+  local ok_val, val_err, payload = policy.validate_handoff_record(entry)
+  if not ok_val or not payload then
+    local ok_raw, raw_line = json_encode(entry or {})
+    quarantine_raw_line("pending_diff_reviews", ok_raw and raw_line or tostring(entry), val_err)
+    cb({ ok = false, queued = false, online = false, quarantined = true, error = val_err }, val_err)
+    return
+  end
+
+  local auth = policy.authorize_bridge_request({
+    base_url = M.get_url(),
+    endpoint_path = "/api/ide/diff-handoff",
+    method = "POST",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    cb({ ok = false, blocked = true, online = false, queued = false, error = auth.reason }, auth.reason)
+    return
+  end
+
   local ok_enc, body = json_encode(payload)
   if not ok_enc then
     cb({ ok = false, queued = false, online = false }, "json encode error")
     return
   end
 
-  http_request("POST", M.get_url() .. "/api/ide/diff-handoff", {
-    headers = post_headers(),
+  http_request("POST", auth.url, {
+    headers = auth.headers,
     body = body,
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, resp_body, err)
@@ -832,10 +958,39 @@ function M.flush_handoffs(opts, cb)
     return
   end
 
+  local auth = policy.authorize_bridge_request({
+    base_url = M.get_url(),
+    endpoint_path = "/api/ide/diff-handoff",
+    method = "POST",
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  })
+  if not auth.allowed then
+    cb({ ok = false, blocked = true, sent = 0, error = auth.reason }, auth.reason)
+    return
+  end
+
   local sync_st = M.read_sync_state()
-  local batch = read_jsonl_batch(M.get_handoffs_path(), sync_st.handoffs_byte_offset, 25, nil)
+  local batch = read_jsonl_batch(
+    M.get_handoffs_path(),
+    sync_st.handoffs_byte_offset,
+    25,
+    policy.validate_handoff_record,
+    "pending_diff_reviews"
+  )
+
+  if batch.quarantined > 0 then
+    sync_st.quarantined_handoffs = (sync_st.quarantined_handoffs or 0) + batch.quarantined
+  end
+
   if #batch.items == 0 then
-    cb({ ok = true, sent = 0, unsent = 0 }, nil)
+    if batch.next_offset ~= sync_st.handoffs_byte_offset or batch.quarantined > 0 then
+      sync_st.handoffs_byte_offset = batch.next_offset
+      M.write_sync_state(sync_st)
+    end
+    cb({ ok = true, sent = 0, quarantined = batch.quarantined, unsent = 0 }, nil)
     return
   end
 
@@ -849,20 +1004,34 @@ function M.flush_handoffs(opts, cb)
       state.flushing_handoffs = false
       local latest = M.read_sync_state()
       latest.handoffs_byte_offset = batch.next_offset
+      if batch.quarantined > 0 then
+        latest.quarantined_handoffs = (latest.quarantined_handoffs or 0) + batch.quarantined
+      end
       latest.last_sync_ts = os.date("!%Y-%m-%dT%H:%M:%SZ")
       latest.last_sync_epoch = os.time()
       M.write_sync_state(latest)
-      cb({ ok = true, sent = sent, handoff_ids = handoff_ids, unsent = 0 }, nil)
+      cb({ ok = true, sent = sent, handoff_ids = handoff_ids, quarantined = batch.quarantined, unsent = 0 }, nil)
       return
     end
     local item = batch.items[idx]
     idx = idx + 1
-    M.post_diff_handoff(item, { queue_on_fail = false, timeout_ms = opts.timeout_ms }, function(res, err)
+    M.post_diff_handoff(item, {
+      queue_on_fail = false,
+      timeout_ms = opts.timeout_ms,
+      origin = auth.origin,
+    }, function(res, err)
       if not res or not res.ok then
         state.flushing_handoffs = false
         local latest = M.read_sync_state()
         local unsent = count_jsonl_after_offset(M.get_handoffs_path(), latest.handoffs_byte_offset)
-        cb({ ok = false, queued = true, sent = sent, unsent = unsent, error = err }, err)
+        cb({
+          ok = false,
+          queued = true,
+          sent = sent,
+          quarantined = batch.quarantined,
+          unsent = unsent,
+          error = err,
+        }, err)
         return
       end
       sent = sent + 1
@@ -899,7 +1068,14 @@ function M.sync_all(opts, cb)
       results.concepts = c_res
       M.flush_handoffs(opts, function(h_res)
         results.handoffs = h_res
-        M.fetch_context({ force = opts.force_context, timeout_ms = opts.timeout_ms }, function(snap, ctx_err)
+        M.fetch_context({
+          force = opts.force_context,
+          timeout_ms = opts.timeout_ms,
+          origin = opts.origin,
+          bufnr = opts.bufnr,
+          path = opts.path,
+          project_root = opts.project_root,
+        }, function(snap, ctx_err)
           results.context_ok = snap ~= nil and ctx_err == nil
           results.ok = (ev_res and ev_res.ok) and (c_res and c_res.ok) and (h_res and h_res.ok) and results.context_ok
 
@@ -921,7 +1097,7 @@ function M.sync_all(opts, cb)
             else
               vim.notify(
                 string.format(
-                  "Coach sync: tutor offline/unreachable (%s) — queued locally (%d unsent event(s), %d concept(s)).",
+                  "Coach sync: tutor offline/blocked (%s) — queued locally (%d unsent event(s), %d concept(s)).",
                   M.get_url(),
                   st.unsent_events,
                   st.unsent_concepts
@@ -940,21 +1116,21 @@ function M.sync_all(opts, cb)
 end
 
 --- Called by coach.ledger on every recorded event; silently flushes every N events (default 25).
-function M.notify_event_recorded()
+function M.notify_event_recorded(origin)
   state.events_since_flush = state.events_since_flush + 1
   local threshold = tonumber(M.config.flush_every_n) or 25
   if threshold > 0 and state.events_since_flush >= threshold then
     state.events_since_flush = 0
     vim.schedule(function()
-      pcall(M.flush_events, { notify = false })
+      pcall(M.flush_events, { notify = false, origin = origin })
     end)
   end
 end
 
 --- Called by coach.capture after appending to concept_inbox.jsonl; silently flushes asynchronously.
-function M.notify_concept_captured()
+function M.notify_concept_captured(origin)
   vim.schedule(function()
-    pcall(M.flush_concepts, { notify = false })
+    pcall(M.flush_concepts, { notify = false, origin = origin })
   end)
 end
 
@@ -970,6 +1146,7 @@ function M.flush_on_leave()
 end
 
 function M.status()
+  policy.load_settings()
   local sync_st = M.read_sync_state()
   local unsent_events, unsynced_bytes = count_jsonl_after_offset(M.get_events_path(), sync_st.byte_offset)
   local unsent_concepts = count_jsonl_after_offset(M.get_concepts_path(), sync_st.concepts_byte_offset)
@@ -985,6 +1162,9 @@ function M.status()
     unsent_concepts = unsent_concepts,
     unsent_handoffs = unsent_handoffs,
     unsynced_bytes = unsynced_bytes,
+    quarantined_events = sync_st.quarantined_events or 0,
+    quarantined_concepts = sync_st.quarantined_concepts or 0,
+    quarantined_handoffs = sync_st.quarantined_handoffs or 0,
     consecutive_failures = sync_st.consecutive_failures,
     last_error = sync_st.last_error,
     snapshot_path = M.get_snapshot_path(),
