@@ -34,3 +34,13 @@ public struct ShipmentLedger
         Adjustments = adjustments;
     }
 }
+
+public struct ShipmentEstimate
+{
+    public int Count;
+
+    public ShipmentEstimate(int count)
+    {
+        Count = count;
+    }
+}

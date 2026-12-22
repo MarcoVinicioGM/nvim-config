@@ -555,7 +555,7 @@ local function write_snapshot(data)
   end
   local ok_r, rules = pcall(require, "coach.rules")
   if ok_r and rules.reload_snapshot then
-    pcall(rules.reload_snapshot)
+    pcall(rules.reload_snapshot, sanitized)
   end
   return true, sanitized
 end

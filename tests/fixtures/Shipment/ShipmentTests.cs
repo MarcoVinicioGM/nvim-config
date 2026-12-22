@@ -55,4 +55,25 @@ public sealed class ShipmentTests
         Assert.Equal(new[] { 20 }, copy.Adjustments);
         Assert.NotSame(first.Adjustments, copy.Adjustments);
     }
+
+    [Fact]
+    public void EqualStartingValuesVsTwoAliases_ValueCopyIsIndependentWhileAliasesShareStorage()
+    {
+        // Two equal starting struct values have independent storage.
+        var estimateA = new ShipmentEstimate(10);
+        var estimateB = estimateA;
+        estimateB.Count += 5;
+
+        Assert.Equal(10, estimateA.Count);
+        Assert.Equal(15, estimateB.Count);
+
+        // Two class variables aliasing one Shipment share the same object storage.
+        var shipmentA = new Shipment(10);
+        var shipmentB = shipmentA;
+        shipmentB.Count += 5;
+
+        Assert.Equal(15, shipmentA.Count);
+        Assert.Equal(15, shipmentB.Count);
+        Assert.Same(shipmentA, shipmentB);
+    }
 }

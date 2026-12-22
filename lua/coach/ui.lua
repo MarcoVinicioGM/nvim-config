@@ -1100,7 +1100,13 @@ render_card = function(ep, extra_notice)
       desc = action_desc("d", "Open Microsoft Learn doc"),
       action = function()
         local cur_origin = resolve_episode_origin(ep)
-        local target_url = (stage and stage.doc_url) or rule.doc_url
+        local target_url = (stage and stage.doc_url)
+          or (ep.original_code and rules.doc_url_for_code and rules.doc_url_for_code(ep.original_code))
+          or rule.doc_url
+        if rules.is_verified_url and not rules.is_verified_url(target_url) then
+          render_card(ep, "**Doc Open Blocked:** unverified_catalog_url")
+          return
+        end
         local auth = policy.authorize_open_url(target_url, { origin = cur_origin })
         if not auth.allowed then
           render_card(ep, "**Doc Open Blocked:** " .. tostring(auth.reason))

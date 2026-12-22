@@ -22,12 +22,26 @@ M.MAX_LINE_LENGTH = 2000
 M.MAX_DIAGNOSTICS = 500
 
 -- Automatic save surface is restricted strictly to these four reviewed analyzer codes.
--- IDE0063 (style preference for existing `using`) is explicitly excluded.
+-- IDE0063 (style preference for existing `using`), Roslynator (RCS*), and syntax-only
+-- topics are explicitly excluded.
 M.AUTOMATIC_CODES = {
   CA2000 = true,
   CA1001 = true,
   CS0108 = true,
   CS0114 = true,
+}
+
+local NON_METHOD_SYNTAX_NODES = {
+  field_declaration = true,
+  property_declaration = true,
+  event_declaration = true,
+  event_field_declaration = true,
+  class_declaration = true,
+  struct_declaration = true,
+  record_declaration = true,
+  enum_declaration = true,
+  delegate_declaration = true,
+  interface_declaration = true,
 }
 
 local GENERATED_SUFFIXES = {
@@ -447,6 +461,119 @@ local function attached_analyzer_namespaces(bufnr)
   return ns_map, has_client
 end
 
+--- Return true if `code` is an aliased style warning or unproven Roslynator code.
+function M.is_rejected_style_or_alias_code(code)
+  if type(code) ~= "string" or code == "" then
+    return false
+  end
+  if rules.FORBIDDEN_ACTIVE_CODES and rules.FORBIDDEN_ACTIVE_CODES[code] then
+    return true
+  end
+  if code:match("^IDE%d+") or code:match("^RCS%d+") then
+    return true
+  end
+  return false
+end
+
+--- Return true when a C# declaration line explicitly uses the `new` member-hiding modifier
+--- (intentional hiding compiles cleanly and belongs only in manual comparison).
+function M.is_intentional_new_hiding_line(line_text)
+  if type(line_text) ~= "string" or line_text == "" then
+    return false
+  end
+  local trimmed = line_text:gsub("^%s+", "")
+  if trimmed:match("^//") or trimmed:match("^/%*") then
+    return false
+  end
+  -- Matches member modifiers ending in `new` before a return/member type + member name
+  -- (never matches `var x = new Foo()` because `=` / `return` precedes `new`).
+  local before_new = trimmed:match("^(.-)%f[%w]new%f[%W]")
+  if not before_new then
+    return false
+  end
+  if before_new:find("[=%(,]") then
+    return false
+  end
+  local only_modifiers = true
+  for word in before_new:gmatch("[%w_]+") do
+    local lw = word:lower()
+    if
+      lw ~= "public"
+      and lw ~= "protected"
+      and lw ~= "internal"
+      and lw ~= "private"
+      and lw ~= "static"
+      and lw ~= "virtual"
+      and lw ~= "sealed"
+      and lw ~= "unsafe"
+      and lw ~= "extern"
+      and lw ~= "async"
+      and lw ~= "partial"
+    then
+      only_modifiers = false
+      break
+    end
+  end
+  if not only_modifiers then
+    return false
+  end
+  local after_new = trimmed:sub(#before_new + 4)
+  -- Expect `<type> <memberName>` after `new`
+  return after_new:match("^%s+[%w_<>,%[%?%.%]]+%s+[%w_]+") ~= nil
+end
+
+local NON_METHOD_LINE_KEYWORDS = {
+  "class",
+  "struct",
+  "record",
+  "enum",
+  "delegate",
+  "interface",
+  "event",
+  "const",
+}
+
+local function line_has_any_keyword(line, keywords)
+  for _, kw in ipairs(keywords) do
+    if line:match("%f[%w]" .. kw .. "%f[%W]") then
+      return true
+    end
+  end
+  return false
+end
+
+--- Restrict the two-call dispatch drill (`CS0108`/`CS0114`) strictly to methods
+--- (never fields, properties, events, constants, or nested types).
+function M.is_method_hiding_member(d, line_text, syntax_range)
+  if type(syntax_range) == "table" and type(syntax_range.type) == "string" then
+    if syntax_range.type == "method_declaration" then
+      return true
+    end
+    if NON_METHOD_SYNTAX_NODES[syntax_range.type] then
+      return false
+    end
+  end
+  if type(line_text) == "string" and line_text ~= "" then
+    local trimmed = line_text:gsub("^%s+", "")
+    if line_has_any_keyword(trimmed, NON_METHOD_LINE_KEYWORDS) then
+      return false
+    end
+    -- Property with `{ get` / `{ set` / `=>` without method parameter parens `(`
+    if not trimmed:find("(", 1, true) then
+      if trimmed:find("{", 1, true) or trimmed:find(";", 1, true) or trimmed:find("=>", 1, true) then
+        return false
+      end
+    end
+  end
+  if type(d) == "table" and type(d.message) == "string" then
+    local ml = d.message:lower()
+    if ml:find("field ", 1, true) or ml:find("property ", 1, true) or ml:find("event ", 1, true) then
+      return false
+    end
+  end
+  return true
+end
+
 --- Verify diagnostic attribution and code eligibility before accepting a finding.
 --- Returns ok (bool), rule (table|nil), raw_code (string|nil), analyzer_id (string|nil).
 function M.is_attributable_analyzer_diagnostic(d, bufnr, opts, ns_cache)
@@ -466,6 +593,11 @@ function M.is_attributable_analyzer_diagnostic(d, bufnr, opts, ns_cache)
     return false, nil, nil, nil
   end
 
+  -- Explicitly reject aliased style warnings (IDE0063, IDE*, RCS*, retired style codes).
+  if M.is_rejected_style_or_alias_code(raw_code) then
+    return false, nil, raw_code, nil
+  end
+
   local automatic = (opts.automatic ~= false)
   if automatic and not M.AUTOMATIC_CODES[raw_code] then
     return false, nil, raw_code, nil
@@ -473,6 +605,9 @@ function M.is_attributable_analyzer_diagnostic(d, bufnr, opts, ns_cache)
 
   local rule = rules.by_roslyn_code(raw_code)
   if not rule then
+    return false, nil, raw_code, nil
+  end
+  if automatic and rule.automatic ~= true then
     return false, nil, raw_code, nil
   end
 
@@ -509,14 +644,17 @@ function M.is_attributable_analyzer_diagnostic(d, bufnr, opts, ns_cache)
   return true, rule, raw_code, analyzer_id
 end
 
-local function make_finding(rule, d, raw_code, analyzer_id, line_text)
+local function make_finding(rule, d, raw_code, analyzer_id, line_text, syntax_range)
   local lnum = math.max(0, d.lnum or 0)
   local col = math.max(0, d.col or 0)
   local end_lnum = math.max(lnum, d.end_lnum or lnum)
   local end_col = math.max(0, d.end_col or col)
+  local is_hiding = (raw_code == "CS0108" or raw_code == "CS0114")
+  local method_drill = is_hiding and M.is_method_hiding_member(d, line_text, syntax_range) or false
   return {
     rule_id = rule.id,
     original_code = raw_code, -- kept distinct from Coach rule/concept ID
+    doc_url = rules.doc_url_for_code and rules.doc_url_for_code(raw_code) or rule.doc_url,
     habit = rule.habit or "general",
     lnum = lnum,
     col = col,
@@ -528,6 +666,7 @@ local function make_finding(rule, d, raw_code, analyzer_id, line_text)
     namespace = d.namespace,
     severity = d.severity,
     has_native_diag = true, -- native analyzer diagnostic already explains the line
+    method_drill_eligible = method_drill,
     symbol = raw_code,
     anchor = make_anchor(rule.id, line_text or d.message, raw_code),
   }
@@ -569,7 +708,24 @@ function M.scan_roslyn(bufnr, coach_ns, opts)
     local ok, rule, raw_code, analyzer_id = M.is_attributable_analyzer_diagnostic(d, bufnr, check_opts, ns_cache)
     if ok then
       local line_text = lines[(d.lnum or 0) + 1] or ""
-      table.insert(findings, make_finding(rule, d, raw_code, analyzer_id, line_text))
+      local is_hiding = (raw_code == "CS0108" or raw_code == "CS0114")
+      local skip_finding = false
+      local syntax_range = nil
+      if is_hiding then
+        -- Never trigger automatic CS0108/CS0114 on intentional `new` hiding (legal manual contrast only),
+        -- and restrict the two-call dispatch drill to methods (not fields/properties/nested types).
+        if M.is_intentional_new_hiding_line(line_text) then
+          skip_finding = true
+        else
+          syntax_range = M.syntax_range_at(bufnr, d.lnum or 0)
+          if check_opts.automatic ~= false and not M.is_method_hiding_member(d, line_text, syntax_range) then
+            skip_finding = true
+          end
+        end
+      end
+      if not skip_finding then
+        table.insert(findings, make_finding(rule, d, raw_code, analyzer_id, line_text, syntax_range))
+      end
     end
   end
 
@@ -619,8 +775,8 @@ function M.scan_eligible(bufnr, eligible_ranges, opts)
 end
 
 --- 2. Explicit manual inspection at cursor (`<leader>mc`).
----    Works without Git, LSP, or Tree-sitter. Never runs regex linting.
----    Returns { findings = ..., syntax_range = ... }.
+---    Works without Git, LSP, or Tree-sitter. Never runs regex linting or manufactures CA/CS codes.
+---    Returns { findings = ..., all_findings = ..., syntax_range = ..., suggested_exercises = ... }.
 function M.inspect_manual(bufnr, lnum, opts)
   opts = opts or {}
   local target_lnum = math.max(0, tonumber(lnum) or 0)
@@ -636,12 +792,67 @@ function M.inspect_manual(bufnr, lnum, opts)
       table.insert(at_cursor, f)
     end
   end
+  local syntax_range = M.syntax_range_at(bufnr, target_lnum)
   return {
     findings = at_cursor,
     all_findings = findings,
-    syntax_range = M.syntax_range_at(bufnr, target_lnum),
+    syntax_range = syntax_range,
+    suggested_exercises = M.suggest_manual_exercises(bufnr, target_lnum, {
+      syntax_range = syntax_range,
+      test_exception = opts.test_exception,
+    }),
     skip_reason = skip_reason,
   }
+end
+
+--- Suggest relevant manual predictive mechanism exercises at a cursor line WITHOUT ever
+--- manufacturing CA/CS diagnostic codes. Always returns manual-only exercise IDs from rules.lua.
+function M.suggest_manual_exercises(bufnr, lnum, opts)
+  opts = opts or {}
+  local suggested = {}
+  local seen = {}
+  local function add(id)
+    if not seen[id] and rules.get(id) then
+      seen[id] = true
+      table.insert(suggested, id)
+    end
+  end
+
+  -- Matching test failure -> bounds/null runtime drill (w02)
+  local exc = tostring(opts.test_exception or "")
+  if exc == "NullReferenceException" or exc == "IndexOutOfRangeException" then
+    add("COACH_BOUNDS_CHECKS")
+  end
+
+  local line_text = ""
+  if vim and vim.api and vim.api.nvim_buf_is_valid(bufnr) then
+    local ok, ls = pcall(vim.api.nvim_buf_get_lines, bufnr, math.max(0, lnum), math.max(0, lnum) + 1, false)
+    if ok and ls and ls[1] then
+      line_text = ls[1]
+    end
+  end
+
+  local sr = opts.syntax_range
+  if line_text:find("%[.-%]") or line_text:find("Length", 1, true) then
+    add("COACH_BOUNDS_CHECKS")
+  end
+  if
+    line_has_any_keyword(line_text, { "virtual", "override" })
+    or M.is_intentional_new_hiding_line(line_text)
+  then
+    -- Two-call dispatch drill restricted strictly to methods!
+    if M.is_method_hiding_member(nil, line_text, sr) then
+      add("COACH_DISPATCH_CONTRAST")
+    end
+  end
+  if line_has_any_keyword(line_text, { "using", "Dispose", "IDisposable" }) then
+    add("COACH_RESOURCE_OWNERSHIP")
+  end
+  if line_has_any_keyword(line_text, { "ref", "struct" }) or line_text:find("(", 1, true) then
+    add("COACH_REF_BY_VALUE")
+  end
+
+  return suggested
 end
 
 --- 3. Legacy-compatible buffer scan (no regex linting, never widens on missing/empty ranges).

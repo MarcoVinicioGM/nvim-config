@@ -76,6 +76,11 @@ local SUITES = {
     module = "suites.test_results",
     desc = "P09: LazyVim test.core extension, single test_coach registration, leaf-only C# filtering (mixed adapters, duplicate parents, same-named tests, partial updates, pass reset), no auto toasts, coreclr & spaced-path CLI fallback",
   },
+  {
+    name = "catalog",
+    module = "suites.catalog",
+    desc = "P10: mechanism catalog (disposal, dispatch, copying, bounds contrasts), exact source & negative fixtures for CA2000/CA1001/CS0108/CS0114, rejects unknown URLs, aliased style warnings, custom Result, transferred ownership guesses, intentional hiding, interface advice",
+  },
 }
 
 local function suite_index()
