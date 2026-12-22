@@ -25,6 +25,8 @@ local function scrub_output(reason)
   end
   state.last_result = nil
   state.last_context = nil
+  -- A scrubbed output can never be applied later: close any open diff preview.
+  apply.cancel_previews(reason or "scrubbed")
   win_mgr.close()
   if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
     vim.bo[buf_mgr.buf_id].modifiable = true
@@ -162,6 +164,8 @@ end
 local function show_result(model_name, title_suffix, text, _usage, req_opts)
   req_opts = req_opts or {}
   local origin = req_opts.origin
+  -- The `r` key below belongs to THIS result only; a newer request supersedes it.
+  local shown_rid = state.request_id
   local live = verify_live_display(origin, false)
   if not live.allowed then
     scrub_output(live.reason)
@@ -225,7 +229,13 @@ local function show_result(model_name, title_suffix, text, _usage, req_opts)
         key = "r",
         desc = "Apply first code block",
         action = function()
-          local apply_live = verify_live_display(origin, true)
+          if shown_rid ~= state.request_id then
+            vim.notify("AI apply blocked: a newer request replaced this result.", vim.log.levels.WARN, { title = "AI Policy" })
+            return
+          end
+          -- Scratch output (generated tests) never edits the source buffer, so the
+          -- buffer-tick policy only gates in-place edits.
+          local apply_live = verify_live_display(origin, not req_opts.open_buffer)
           if not apply_live.allowed then
             scrub_output(apply_live.reason)
             vim.notify(
@@ -235,7 +245,9 @@ local function show_result(model_name, title_suffix, text, _usage, req_opts)
             )
             return
           end
-          local target = req_opts.target or (state.last_context and state.last_context.target)
+          -- Only the target captured for THIS request. A target left over from an
+          -- earlier request (state.last_context) is never a valid fallback.
+          local target = req_opts.target
           if not target or (origin and target.bufnr ~= origin.bufnr) then
             vim.notify("AI apply blocked: target no longer matches request origin.", vim.log.levels.WARN, { title = "AI Policy" })
             return

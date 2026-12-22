@@ -106,6 +106,11 @@ local SUITES = {
     module = "suites.transport",
     desc = "P17: fake SSE/JSON servers, forced local model across micro/flash/deep, split frames, cancellation, malformed responses, overlapping requests, token spinner, shared budget race across two processes, disconnected local model, plane mode isolation",
   },
+  {
+    name = "apply",
+    module = "suites.apply",
+    desc = "P18: two LSP clients, multibyte ranges, reverse selections, changed line, wiped buffer, multiple/partial fences, cancelled preview; only the unchanged confirmed range changes, once, one undo; scratch test output preserved",
+  },
 }
 
 local function suite_index()
