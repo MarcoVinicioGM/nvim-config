@@ -96,6 +96,11 @@ local SUITES = {
     module = "suites.bridge",
     desc = "P14: capability negotiation (v1 vs extended), export redaction, two-installation disconnected replay, strict v1 fields, expired snapshot/404/bad cert safety, reconnect retry, legacy ID migration, cached health status with zero blocking probes",
   },
+  {
+    name = "retrieval",
+    module = "suites.retrieval",
+    desc = "P16: pre-TF-IDF authorized section filtering (locked highest score never appears), Unicode preservation, no free reveal via mR/stale cache/reopen, explicit L3 single source via ladder, static fallback on missing manifest/books/zero matches/offline, single Coach window, P15 learning sanitization",
+  },
 }
 
 local function suite_index()

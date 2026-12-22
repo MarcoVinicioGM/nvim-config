@@ -37,6 +37,15 @@ return {
 
       local buf_mgr = ui.create_buffer_manager("CSharpDocs")
       local win_mgr = ui.create_window_manager(buf_mgr)
+      local using_coach_window = false
+
+      local function clear_local_buf()
+        if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
+          vim.bo[buf_mgr.buf_id].modifiable = true
+          vim.api.nvim_buf_set_lines(buf_mgr.buf_id, 0, -1, false, {})
+          vim.bo[buf_mgr.buf_id].modifiable = false
+        end
+      end
 
       local function scrub_output(reason)
         state.request_id = state.request_id + 1
@@ -48,17 +57,30 @@ return {
         state.last_result = nil
         state.last_origin = nil
         win_mgr.close()
-        if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
-          vim.bo[buf_mgr.buf_id].modifiable = true
-          vim.api.nvim_buf_set_lines(buf_mgr.buf_id, 0, -1, false, {})
-          vim.bo[buf_mgr.buf_id].modifiable = false
+        clear_local_buf()
+        if using_coach_window then
+          local coach_ui = package.loaded["coach.ui"]
+          if coach_ui and type(coach_ui._get_view_kind) == "function" and coach_ui._get_view_kind() == "docs" then
+            if type(coach_ui.clear_surface_lines) == "function" then
+              coach_ui.clear_surface_lines()
+            end
+            if type(coach_ui.close_window) == "function" then
+              coach_ui.close_window(reason or "scrubbed")
+            end
+          end
+          using_coach_window = false
         end
       end
 
       local function verify_live_ai_display(origin)
+        local float_buf = buf_mgr.buf_id
+        local coach_ui = package.loaded["coach.ui"]
+        if using_coach_window and coach_ui and type(coach_ui._get_card_buf) == "function" then
+          float_buf = coach_ui._get_card_buf()
+        end
         return policy.authorize_reopen(origin, {
           check_current_root = true,
-          float_buf = buf_mgr.buf_id,
+          float_buf = float_buf,
         })
       end
 
@@ -109,7 +131,8 @@ return {
         return policy.resolve_doc_url(type_name, symbol)
       end
 
-      local function open_verified_url(url, origin)
+      local function open_verified_url(url, origin, opts)
+        opts = opts or {}
         local auth = policy.authorize_open_url(url, { origin = origin })
         if not auth.allowed then
           vim.notify(
@@ -119,21 +142,65 @@ return {
           )
           return false, auth.reason
         end
-        -- Record docs disclosure through the shared reducer if an active episode exists at cursor.
-        if type(origin) == "table" and type(origin.bufnr) == "number" and vim.api.nvim_buf_is_valid(origin.bufnr) then
-          local ok_lad, ladder = pcall(require, "coach.ladder")
-          if ok_lad and ladder.find_episode_at and ladder.reduce then
-            local lnum = 0
-            if vim.api.nvim_get_current_buf() == origin.bufnr then
-              lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
-            end
-            local ep = ladder.find_episode_at(origin.bufnr, lnum, 1)
-            if ep then
-              pcall(ladder.reduce, ep, { type = "disclose_docs", origin = origin })
-            end
+        -- Record docs disclosure through the shared reducer if an episode is provided or at cursor.
+        local ep = opts.episode
+        local ok_lad, ladder = pcall(require, "coach.ladder")
+        if not ep and ok_lad and ladder.find_episode_at and type(origin) == "table" and type(origin.bufnr) == "number" and vim.api.nvim_buf_is_valid(origin.bufnr) then
+          local lnum = 0
+          if vim.api.nvim_get_current_buf() == origin.bufnr then
+            lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+          end
+          ep = ladder.find_episode_at(origin.bufnr, lnum, 1)
+        end
+        if ep and ok_lad and type(ladder.reduce) == "function" then
+          local r = ladder.reduce(ep, { type = "disclose_docs", origin = origin })
+          if r and r.denied then
+            return false, r.reason or "denied_by_ladder"
           end
         end
         vim.ui.open(auth.url)
+        return true, nil
+      end
+
+      -- Route explicit L3 episode source/doc disclosures through the shared ladder and policy.
+      local function open_episode_source(ep, source_info, opts)
+        opts = opts or {}
+        if type(ep) ~= "table" then
+          return false, "no_episode"
+        end
+        local origin = opts.origin
+        local doc_url = (type(source_info) == "table" and source_info.doc_url) or nil
+        if not doc_url then
+          local ok_r, rules = pcall(require, "coach.rules")
+          if ok_r and rules and type(rules.get) == "function" then
+            local rule = rules.get(ep.rule_id)
+            doc_url = rule and rule.doc_url or nil
+          end
+        end
+        local has_attempt = ep.first_attempt ~= nil or (ep.attempt_count or ep.attempts or 0) > 0 or ep.skipped == true or ep.attempt_state == "skipped"
+        if opts.require_attempt ~= false and not has_attempt then
+          return false, "requires_attempt_or_skip"
+        end
+        local ok_lad, ladder = pcall(require, "coach.ladder")
+        if ok_lad and type(ladder.reduce) == "function" then
+          local r = ladder.reduce(ep, {
+            type = (type(source_info) == "table" and source_info.text) and "disclose_passage" or "disclose_docs",
+            origin = origin,
+            mode = (origin and origin.mode) or ep.mode,
+          })
+          if r and r.denied then
+            return false, r.reason or "denied_by_ladder"
+          end
+        end
+        if doc_url and not policy.is_plane_mode() then
+          local auth = policy.authorize_open_url(doc_url, { origin = origin })
+          if not auth.allowed then
+            return false, auth.reason
+          end
+          if opts.open_browser == true then
+            vim.ui.open(auth.url)
+          end
+        end
         return true, nil
       end
 
@@ -207,8 +274,44 @@ return {
         end)
       end
 
-      -- ==================== WINDOW RENDERER (single non-stacking float) ====================
+      -- ==================== SINGLE REUSABLE WINDOW RENDERER (no duplicate float) ====================
       local function render_window(lines, title, footer, extra_keymaps)
+        local ok_ui, coach_ui = pcall(require, "coach.ui")
+        if ok_ui and type(coach_ui.show_view) == "function" then
+          local km = vim.deepcopy(extra_keymaps or {})
+          local has_q = false
+          for _, item in ipairs(km) do
+            if item.key == "q" then
+              has_q = true
+              break
+            end
+          end
+          if not has_q then
+            table.insert(km, {
+              key = "q",
+              desc = "Close Coach window and restore focus",
+              action = function()
+                using_coach_window = false
+                coach_ui.close_window("user_closed")
+              end,
+            })
+          end
+          using_coach_window = true
+          coach_ui.show_view({
+            surface = "docs",
+            title = title or " C# Docs ",
+            footer = footer or " [q] close ",
+            filetype = "markdown",
+            lines = lines,
+            extra_keymaps = km,
+            on_close = function(reason)
+              using_coach_window = false
+              coach_ui.close_window(reason or "user_closed")
+            end,
+          })
+          return
+        end
+        using_coach_window = false
         local buf = buf_mgr.get()
         vim.bo[buf].modifiable = true
         buf_mgr.set_lines(lines)
@@ -511,7 +614,10 @@ Return ONLY valid JSON (no markdown fences) with this structure:
           return
         end
 
-        local can_expand = origin and origin.root_class == "personal" and origin.mode == "work"
+        local can_expand = (not policy.is_plane_mode())
+          and origin
+          and origin.root_class == "personal"
+          and origin.mode == "work"
         local lines = {
           "# " .. symbol .. " — Official Docs (Local Hover + Verified Catalog)",
           "",
@@ -606,18 +712,31 @@ Return ONLY valid JSON (no markdown fences) with this structure:
       package.loaded["coach.csharp_docs_internal"] = {
         resolve_learn_url = resolve_learn_url,
         open_verified_url = open_verified_url,
+        open_episode_source = open_episode_source,
         fetch_ai_docs = fetch_ai_docs,
         fetch_docs = fetch_docs,
         show_lsp_first_docs = show_lsp_first_docs,
         clear_cache = SessionCache.clear,
         clear_cached_output = scrub_output,
         get_buffer_lines = function()
+          if using_coach_window then
+            local coach_ui = package.loaded["coach.ui"]
+            if coach_ui and type(coach_ui._get_view_kind) == "function" and coach_ui._get_view_kind() == "docs" then
+              return coach_ui._get_card_lines()
+            end
+          end
           if not (buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id)) then
             return {}
           end
           return vim.api.nvim_buf_get_lines(buf_mgr.buf_id, 0, -1, false)
         end,
         is_window_open = function()
+          if using_coach_window then
+            local coach_ui = package.loaded["coach.ui"]
+            if coach_ui and type(coach_ui.is_window_open) == "function" then
+              return coach_ui.is_window_open("docs")
+            end
+          end
           return win_mgr.get() ~= nil
         end,
         get_legacy_cache_dir = function()

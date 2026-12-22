@@ -3236,6 +3236,74 @@ function M.sanitize_context_snapshot(data)
     out.blind_spots = spots
   end
 
+  -- P15 contract: optional sanitized `learning` scope projection (zero free text or Prove bank data).
+  if type(data.learning) == "table" then
+    local l = data.learning
+    local clean_l = {}
+    local tracks = { work = true, interview = true, depth = true }
+    local stages = { prime = true, build = true, review = true, prove = true }
+    if type(l.track) == "string" and tracks[l.track] then
+      clean_l.track = l.track
+    end
+    if type(l.unit_id) == "string" and M.is_valid_unit_id(l.unit_id) then
+      clean_l.unit_id = l.unit_id
+    end
+    if type(l.stage) == "string" and stages[l.stage] then
+      clean_l.stage = l.stage
+    end
+    if type(l.suggested_topic) == "string" and M.is_valid_topic_id(l.suggested_topic) then
+      clean_l.suggested_topic = l.suggested_topic
+    end
+    if type(l.topics) == "table" then
+      local topics = {}
+      for _, tid in ipairs(l.topics) do
+        if M.is_valid_topic_id(tid) then
+          table.insert(topics, tid)
+        end
+      end
+      clean_l.topics = topics
+    end
+    if type(l.prerequisites) == "table" then
+      local prereqs = {}
+      for _, uid in ipairs(l.prerequisites) do
+        if M.is_valid_unit_id(uid) then
+          table.insert(prereqs, uid)
+        end
+      end
+      if #prereqs > 0 then
+        clean_l.prerequisites = prereqs
+      end
+    end
+    if type(l.allowed_resource_ids) == "table" then
+      local res = {}
+      for _, rid in ipairs(l.allowed_resource_ids) do
+        if type(rid) == "string" and #rid <= 64 and rid:match("^[a-zA-Z0-9_%-%.]+$") then
+          table.insert(res, rid)
+        end
+      end
+      clean_l.allowed_resource_ids = res
+    end
+    if type(l.allowed_section_ids) == "table" then
+      local secs = {}
+      for _, sid in ipairs(l.allowed_section_ids) do
+        if type(sid) == "string" and #sid <= 64 and sid:match("^[a-zA-Z0-9_%-%.]+$") then
+          table.insert(secs, sid)
+        end
+      end
+      clean_l.allowed_section_ids = secs
+    end
+    local due = tonumber(l.due)
+    if due and is_int_in_range(due, 0, 999) then
+      clean_l.due = due
+    end
+    if type(l.revision) == "string" and #l.revision <= 32 and l.revision:match("^[a-zA-Z0-9_%-]+$") then
+      clean_l.revision = l.revision
+    end
+    if next(clean_l) ~= nil then
+      out.learning = clean_l
+    end
+  end
+
   -- Explicitly NEVER copy coach_mode_hint or free-text fields from Studio context.
   return out
 end

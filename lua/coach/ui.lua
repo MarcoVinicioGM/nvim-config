@@ -241,19 +241,32 @@ end
 
 local function scrub_card(reason)
   local restore_win = card_state.prev_win or card_win_mgr.prev_win()
-  local was_card = (card_state.active_view == "card")
+  local should_scrub = (
+    card_state.active_view == "card"
+    or card_state.active_view == "retrieval"
+    or card_state.active_view == "mentor"
+    or card_state.active_view == "docs"
+  )
   card_state.view_seq = card_state.view_seq + 1
   cancel_active_card_state(reason)
   card_state.active_view = nil
   card_state.prev_win = nil
   card_win_mgr.close({ restore_focus = false })
-  if was_card and card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
+  if should_scrub and card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
     vim.bo[card_buf_mgr.buf_id].modifiable = true
     vim.api.nvim_buf_set_lines(card_buf_mgr.buf_id, 0, -1, false, {})
     vim.bo[card_buf_mgr.buf_id].modifiable = false
   end
   if restore_win and vim.api.nvim_win_is_valid(restore_win) then
     pcall(vim.api.nvim_set_current_win, restore_win)
+  end
+end
+
+function M.clear_surface_lines()
+  if card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
+    vim.bo[card_buf_mgr.buf_id].modifiable = true
+    vim.api.nvim_buf_set_lines(card_buf_mgr.buf_id, 0, -1, false, {})
+    vim.bo[card_buf_mgr.buf_id].modifiable = false
   end
 end
 
@@ -771,6 +784,57 @@ render_card = function(ep, extra_notice, precomputed)
           rule.curriculum_ref.topic
         )
       )
+    end
+
+    -- P16: At explicit L3+ after a committed attempt or explicit skip, attach at most ONE
+    -- authorized local source & section excerpt (never cached stale across scope/revision changes).
+    -- Zero AI calls; missing manifest/books/zero matches/offline mode keep the static exercise intact.
+    local has_attempt_or_skip = (ep.first_attempt ~= nil)
+      or ((ep.attempt_count or ep.attempts or 0) > 0)
+      or (ep.skipped == true)
+      or (ep.attempt_state == "skipped")
+    if has_attempt_or_skip then
+      local ret_opts = (precomputed and type(precomputed.retrieval_opts) == "table") and precomputed.retrieval_opts or {}
+      local ok_m, mentor = pcall(require, "mentor-rag")
+      if ok_m and mentor and type(mentor.retrieve_for_card) == "function" then
+        local src_res = mentor.retrieve_for_card({
+          episode = ep,
+          rule = rule,
+          origin = ep_origin,
+          scope = ret_opts.scope or ep._retrieval_scope,
+          manifest = ret_opts.manifest,
+          manifest_path = ret_opts.manifest_path,
+          index = ret_opts.index,
+          index_path = ret_opts.index_path,
+          query = ret_opts.query,
+          similarity_threshold = ret_opts.similarity_threshold,
+          explicit_l3 = true,
+          record_disclosure = true,
+        })
+        if src_res and src_res.ok and src_res.chunk then
+          local c = src_res.chunk
+          vim.list_extend(lines, {
+            "",
+            "### Source Excerpt",
+            string.format(
+              "**Source:** `%s` · **Section:** `%s` (`%s`%s)",
+              tostring(c.source or c.resource_id or "unknown"),
+              tostring(c.heading or c.section_id or "section"),
+              tostring(c.section_id or "section"),
+              c.revision and (", `" .. tostring(c.revision) .. "`") or ""
+            ),
+            "",
+          })
+          for _, l in ipairs(vim.split(c.text or "", "\n")) do
+            table.insert(lines, "> " .. l)
+          end
+        elseif src_res and src_res.reason == "prove_stage_studio_only" then
+          vim.list_extend(lines, {
+            "",
+            "_Prove stage: Continue in Studio for this unit._",
+          })
+        end
+      end
     end
   end
 
@@ -1452,7 +1516,123 @@ function M.open_card(ep, opts)
     origin = ep_origin,
     mode = mode,
     root_switched = root_switched,
+    retrieval_opts = opts.retrieval_opts,
   })
+end
+
+--- Explicitly request ONE eligible local source & section excerpt for the card at L3+.
+--- Requires a committed attempt or explicit skip, verifies live origin/scope/revision,
+--- routes disclosure through coach/ladder.lua, and makes ZERO AI calls.
+--- Missing manifest, zero matches, missing books, and offline mode still permit the static exercise.
+function M.request_card_source(ep, opts)
+  opts = opts or {}
+  if not ep then
+    return { ok = false, chunk = nil, static_only = true, reason = "no_episode" }
+  end
+  local rule = rules.get(ep.rule_id)
+  if not rule then
+    return { ok = false, chunk = nil, static_only = true, reason = "unknown_rule" }
+  end
+
+  local ep_origin = (opts.origin ~= nil) and opts.origin or resolve_episode_origin(ep)
+  local mode = opts.mode or resolve_live_mode(ep, ep_origin)
+
+  local has_attempt_or_skip = (ep.first_attempt ~= nil)
+    or ((ep.attempt_count or ep.attempts or 0) > 0)
+    or (ep.skipped == true)
+    or (ep.attempt_state == "skipped")
+  if not has_attempt_or_skip then
+    return { ok = false, chunk = nil, static_only = true, reason = "requires_attempt_or_skip" }
+  end
+
+  local at_l3 = (opts.explicit_l3 == true)
+    or ((tonumber(ep.view_level) or 0) >= 3)
+    or ((tonumber(ep.max_level_viewed) or 0) >= 3)
+  if not at_l3 then
+    return { ok = false, chunk = nil, static_only = true, reason = "requires_explicit_l3" }
+  end
+
+  -- Ensure episode view reaches L3 explicitly via shared reducer if caller requested explicit_l3.
+  if (tonumber(ep.view_level) or 0) < 3 then
+    ladder.reduce(ep, { type = "escalate", level = 3, mode = mode, origin = ep_origin })
+  end
+
+  local ok_m, mentor = pcall(require, "mentor-rag")
+  if not ok_m or not mentor or type(mentor.retrieve_for_card) ~= "function" then
+    render_card(ep, nil, { origin = ep_origin, mode = mode })
+    return { ok = false, chunk = nil, static_only = true, reason = "mentor_unavailable" }
+  end
+
+  local res = mentor.retrieve_for_card({
+    episode = ep,
+    rule = rule,
+    origin = ep_origin,
+    scope = opts.scope or ep._retrieval_scope,
+    manifest = opts.manifest,
+    manifest_path = opts.manifest_path,
+    index = opts.index,
+    index_path = opts.index_path,
+    query = opts.query,
+    similarity_threshold = opts.similarity_threshold,
+    max_excerpt_chars = opts.max_excerpt_chars,
+    explicit_l3 = true,
+    record_disclosure = true,
+  })
+
+  if opts.render ~= false then
+    render_card(ep, nil, {
+      origin = ep_origin,
+      mode = mode,
+      retrieval_opts = {
+        scope = opts.scope or ep._retrieval_scope,
+        manifest = opts.manifest,
+        manifest_path = opts.manifest_path,
+        index = opts.index,
+        index_path = opts.index_path,
+        query = opts.query,
+        similarity_threshold = opts.similarity_threshold,
+      },
+    })
+  end
+  return res
+end
+
+--- Render a single retrieved source inside the shared reusable Coach window.
+function M.open_retrieval_view(result, opts)
+  opts = opts or {}
+  local c = type(result) == "table" and result.chunk or nil
+  if not c or c.locked == true or c.spoiler_safe == false then
+    return false, (type(result) == "table" and result.reason) or "no_source"
+  end
+  local lines = {
+    "# Source Excerpt",
+    "",
+    string.format(
+      "**Source:** `%s` · **Section:** `%s` (`%s`%s)",
+      tostring(c.source or c.resource_id or "unknown"),
+      tostring(c.heading or c.section_id or "section"),
+      tostring(c.section_id or "section"),
+      c.revision and (", `" .. tostring(c.revision) .. "`") or ""
+    ),
+    "",
+  }
+  for _, l in ipairs(vim.split(c.text or "", "\n")) do
+    table.insert(lines, "> " .. l)
+  end
+  local doc_url = (type(result) == "table" and result.doc_url) or c.doc_url
+  if doc_url and rules.is_verified_url and rules.is_verified_url(doc_url) then
+    table.insert(lines, "")
+    table.insert(lines, string.format("**Official Doc:** [%s](%s)", doc_url, doc_url))
+  end
+  M.show_view({
+    surface = "retrieval",
+    title = opts.title or " Retrieved Source ",
+    footer = " [q] close ",
+    filetype = "markdown",
+    lines = lines,
+    include_keys = { q = true, ["<Esc>"] = true },
+  })
+  return true, nil
 end
 
 -- ==================== MISTAKE LEDGER FLOAT (<leader>ml) ====================
