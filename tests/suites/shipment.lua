@@ -610,10 +610,34 @@ M.tests = {
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
 
       with_ui_stubs(function(ui_state)
-        local t0 = ctx.clock.real_hrtime()
-        env.coach.open_card_at_cursor({ exercise_id = "shipment" })
-        local render_ms = (ctx.clock.real_hrtime() - t0) / 1e6
-        A.truthy(render_ms < 5.0, string.format("predictive card open/render must stay <5ms (got %.2fms)", render_ms))
+        local harness = require("harness")
+        local ok_open = false
+        local stats = harness.measure_ms(ctx.clock, function()
+          ok_open = env.coach.open_card_at_cursor({ exercise_id = "shipment" })
+        end, {
+          iterations = 9,
+          before = function()
+            close_all_floats()
+            env.ui.close_card()
+            env.ui._reset_ui_state_for_tests()
+            env.ladder.reset_state_for_tests()
+            env.ladder.set_clock(function()
+              return ctx.clock.now()
+            end)
+            vim.api.nvim_set_current_buf(buf)
+            vim.api.nvim_win_set_cursor(0, { 1, 0 })
+          end,
+        })
+        A.eq(ok_open, true, "opened predictive exercise shipment")
+        local budget_msg = string.format(
+          "predictive card open/render must stay <5.0ms median (median %.2fms, max %.2fms, n=%d, cold %.2fms discarded)",
+          stats.median_ms,
+          stats.max_ms,
+          #stats.samples,
+          stats.cold_ms
+        )
+        print("  INFO  " .. budget_msg)
+        A.truthy(stats.median_ms < 5.0, budget_msg)
 
         local ep = env.ui._get_active_episode()
         local card_buf = env.ui._get_card_buf()

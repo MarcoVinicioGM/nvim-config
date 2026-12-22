@@ -547,6 +547,66 @@ function M.make_assert()
   return A
 end
 
+--- Measure elapsed wall-clock milliseconds of `fn` across 1 discarded cold run plus
+--- `iterations` warm samples (default 9) using `clock.real_hrtime()`.
+--- Optional `opts.before(i)` / `opts.after(i)` hooks run outside the timed region.
+--- Returns { cold_ms, samples, median_ms, max_ms }.
+function M.measure_ms(clock, fn, opts)
+  opts = opts or {}
+  local iterations = opts.iterations or 9
+  local before = opts.before
+  local after = opts.after
+  local real_hrtime = clock.real_hrtime
+
+  if before then
+    before(0)
+  end
+  local cold_t0 = real_hrtime()
+  fn(0)
+  local cold_ms = (real_hrtime() - cold_t0) / 1e6
+  if after then
+    after(0)
+  end
+
+  local samples = {}
+  local max_ms = 0
+  for i = 1, iterations do
+    if before then
+      before(i)
+    end
+    local t0 = real_hrtime()
+    fn(i)
+    local ms = (real_hrtime() - t0) / 1e6
+    if after then
+      after(i)
+    end
+    samples[i] = ms
+    if ms > max_ms then
+      max_ms = ms
+    end
+  end
+
+  local sorted = {}
+  for i = 1, #samples do
+    sorted[i] = samples[i]
+  end
+  table.sort(sorted)
+  local mid = math.floor(#sorted / 2)
+  local median_ms
+  if (#sorted % 2) == 1 then
+    median_ms = sorted[mid + 1]
+  else
+    median_ms = (sorted[mid] + sorted[mid + 1]) / 2
+  end
+
+  return {
+    cold_ms = cold_ms,
+    samples = samples,
+    median_ms = median_ms,
+    max_ms = max_ms,
+  }
+end
+
 --- Create the full isolated test environment for a run.
 function M.create_env(root)
   root = normalize_path(root)
