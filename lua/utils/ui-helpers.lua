@@ -30,8 +30,10 @@ function M.create_buffer_manager(name_prefix)
     manager.buf_id = vim.api.nvim_create_buf(false, true)
     pcall(vim.api.nvim_buf_set_name, manager.buf_id, manager.name_prefix .. "-" .. manager.buf_id)
 
-    vim.bo[manager.buf_id].bufhidden = "hide"
-    vim.bo[manager.buf_id].swapfile = false
+    vim.api.nvim_set_option_value("buftype", "nofile", { buf = manager.buf_id })
+    vim.api.nvim_set_option_value("bufhidden", "hide", { buf = manager.buf_id })
+    vim.api.nvim_set_option_value("swapfile", false, { buf = manager.buf_id })
+    vim.api.nvim_set_option_value("undofile", false, { buf = manager.buf_id })
 
     return manager.buf_id
   end
@@ -48,7 +50,9 @@ function M.create_buffer_manager(name_prefix)
 
   function manager.set_filetype(ft)
     local buf = manager.get()
-    vim.bo[buf].filetype = ft
+    if vim.bo[buf].filetype ~= ft then
+      vim.bo[buf].filetype = ft
+    end
   end
 
   return manager
@@ -70,6 +74,8 @@ function M.create_window_manager(buffer_manager)
     win_id = nil,
     buf_mgr = buffer_manager,
     _extra_keys = {},
+    _bound_buf = nil,
+    _bound_keys = {}, -- [mode .. "\0" .. key] = { mode = mode, key = key, desc = desc, action = fn }
     _prev_win = nil,
     _on_close = nil,
     _seq = 0,
@@ -123,7 +129,9 @@ function M.create_window_manager(buffer_manager)
   -- Open or create window
   function manager.open(opts)
     opts = opts or {}
-    remember_prev_win()
+    if opts.preserve_prev_win ~= true then
+      remember_prev_win()
+    end
     manager._seq = manager._seq + 1
     manager._on_close = opts.on_close
 
@@ -132,10 +140,12 @@ function M.create_window_manager(buffer_manager)
     local width_ratio = opts.width_ratio or 0.75
     local height_ratio = opts.height_ratio or 0.75
 
-    local width = math.floor(vim.o.columns * width_ratio)
-    local height = math.floor(vim.o.lines * height_ratio)
-    local col = math.floor((vim.o.columns - width) / 2)
-    local row = math.floor((vim.o.lines - height) / 2)
+    local cols = vim.o.columns
+    local lines_o = vim.o.lines
+    local width = math.floor(cols * width_ratio)
+    local height = math.floor(lines_o * height_ratio)
+    local col = math.floor((cols - width) / 2)
+    local row = math.floor((lines_o - height) / 2)
 
     local win_opts = {
       relative = "editor",
@@ -152,25 +162,35 @@ function M.create_window_manager(buffer_manager)
       win_opts.footer = opts.footer
       win_opts.footer_pos = "center"
     end
-    manager.win_id = vim.api.nvim_open_win(buf, true, win_opts)
+    local enter = opts.focus ~= false
+    local win = vim.api.nvim_open_win(buf, enter, win_opts)
+    manager.win_id = win
 
-    -- Set window options
-    vim.wo[manager.win_id].wrap = opts.wrap ~= false -- default true
-    vim.wo[manager.win_id].linebreak = opts.linebreak ~= false -- default true
-    vim.wo[manager.win_id].conceallevel = opts.conceallevel or 2
-    vim.wo[manager.win_id].cursorline = opts.cursorline ~= false -- default true
-    vim.wo[manager.win_id].winblend = opts.winblend or 0
-    vim.wo[manager.win_id].signcolumn = "no"
+    -- Set window options directly (`style = "minimal"` already sets signcolumn = "no").
+    local wo_scope = { win = win }
+    vim.api.nvim_set_option_value("wrap", opts.wrap ~= false, wo_scope)
+    vim.api.nvim_set_option_value("linebreak", opts.linebreak ~= false, wo_scope)
+    vim.api.nvim_set_option_value("conceallevel", opts.conceallevel or 2, wo_scope)
+    vim.api.nvim_set_option_value("cursorline", opts.cursorline ~= false, wo_scope)
+    if opts.winblend and opts.winblend ~= 0 then
+      vim.api.nvim_set_option_value("winblend", opts.winblend, wo_scope)
+    end
 
     -- Setup close keymaps
     manager._setup_close_keymaps(buf, opts.extra_keymaps, opts.on_close)
 
-    return manager.win_id
+    return win
   end
 
-  -- Setup standard close keymaps (and re-bind extra_keymaps cleanly)
+  -- Setup standard close keymaps (and re-bind extra_keymaps cleanly using stable per-buffer dispatchers)
   function manager._setup_close_keymaps(buf, extra_keymaps, on_close)
     manager._on_close = on_close
+    if manager._bound_buf ~= buf then
+      manager._bound_buf = buf
+      manager._bound_keys = {}
+    end
+    local bound = manager._bound_keys
+
     local close_fn = function()
       if type(manager._on_close) == "function" then
         manager._on_close("user_closed")
@@ -179,30 +199,52 @@ function M.create_window_manager(buffer_manager)
       end
     end
 
-    vim.keymap.set("n", "q", close_fn, { buffer = buf, silent = true, nowait = true, desc = "Close window and restore focus" })
-    vim.keymap.set("n", "<Esc>", close_fn, { buffer = buf, silent = true, nowait = true, desc = "Close window and restore focus" })
+    local desired = {
+      ["n\0q"] = { mode = "n", key = "q", desc = "Close window and restore focus", action = close_fn },
+      ["n\0<Esc>"] = { mode = "n", key = "<Esc>", desc = "Close window and restore focus", action = close_fn },
+    }
 
-    -- Remove previously registered extra keymaps so stale bindings do not linger
-    if manager._extra_keys then
-      for _, prev in ipairs(manager._extra_keys) do
-        pcall(vim.keymap.del, prev.mode, prev.key, { buffer = buf })
-      end
-    end
-    manager._extra_keys = {}
-
-    -- Add any extra keymaps
     if extra_keymaps then
       for _, mapping in ipairs(extra_keymaps) do
         local modes = type(mapping.mode) == "table" and mapping.mode or { mapping.mode or "n" }
         for _, mode in ipairs(modes) do
-          vim.keymap.set(
-            mode,
-            mapping.key,
-            mapping.action,
-            { buffer = buf, silent = true, nowait = true, desc = mapping.desc }
-          )
-          table.insert(manager._extra_keys, { mode = mode, key = mapping.key })
+          desired[mode .. "\0" .. mapping.key] = {
+            mode = mode,
+            key = mapping.key,
+            desc = mapping.desc,
+            action = mapping.action,
+          }
         end
+      end
+    end
+
+    -- Delete only keys that are no longer active on this surface.
+    for slot, prev in pairs(bound) do
+      if not desired[slot] then
+        pcall(vim.keymap.del, prev.mode, prev.key, { buffer = buf })
+        bound[slot] = nil
+      end
+    end
+
+    -- Update active dispatchers in place; only call vim.keymap.set for newly added keys or changed desc.
+    for slot, spec in pairs(desired) do
+      local existing = bound[slot]
+      if existing and existing.desc == spec.desc then
+        existing.action = spec.action
+      else
+        local entry = {
+          mode = spec.mode,
+          key = spec.key,
+          desc = spec.desc,
+          action = spec.action,
+        }
+        bound[slot] = entry
+        vim.keymap.set(spec.mode, spec.key, function()
+          local cur = bound[slot]
+          if cur and type(cur.action) == "function" then
+            return cur.action()
+          end
+        end, { buffer = buf, silent = true, nowait = true, desc = spec.desc })
       end
     end
   end
@@ -211,8 +253,10 @@ function M.create_window_manager(buffer_manager)
   function manager.show(opts)
     opts = opts or {}
     local existing_win = manager.get()
+    local just_opened = false
     if not existing_win then
       existing_win = manager.open(opts)
+      just_opened = true
     else
       if opts.preserve_prev_win ~= true then
         remember_prev_win()
@@ -231,7 +275,7 @@ function M.create_window_manager(buffer_manager)
       end
       manager._setup_close_keymaps(manager.buf_mgr.get(), opts.extra_keymaps, opts.on_close)
     end
-    if opts.focus ~= false then
+    if opts.focus ~= false and not just_opened and vim.api.nvim_get_current_win() ~= existing_win then
       vim.api.nvim_set_current_win(existing_win)
     end
     if opts.scroll_to_top ~= false then

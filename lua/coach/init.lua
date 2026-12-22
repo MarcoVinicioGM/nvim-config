@@ -25,6 +25,8 @@ local state = {
   initialized = false,
   timers = {}, -- [bufnr] = uv_timer
   generations = {}, -- [bufnr] = monotonically increasing integer generation
+  root_cache = {}, -- [bufnr] = { name = string, pv = number, root = string }
+  hash_cache = {}, -- [bufnr] = { name = string, hash = string }
 }
 
 local function next_generation(bufnr)
@@ -51,22 +53,36 @@ local function is_csharp_buffer(bufnr)
 end
 
 local function project_root_for(bufnr)
+  local valid = type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr)
+  local name = valid and vim.api.nvim_buf_get_name(bufnr) or ""
+  if valid and name ~= "" then
+    local cached = state.root_cache[bufnr]
+    if cached and cached.name == name then
+      return cached.root
+    end
+  end
+
+  local resolved = nil
   if vim.fs and vim.fs.root then
     local ok, root = pcall(vim.fs.root, bufnr, { ".git", ".sln", ".csproj", ".editorconfig" })
     if ok and root then
-      return root
+      resolved = root
     end
   end
-  if vim.api.nvim_buf_is_valid(bufnr) then
-    local name = vim.api.nvim_buf_get_name(bufnr)
-    if type(name) == "string" and name ~= "" then
-      local dir = vim.fn.fnamemodify(name, ":p:h")
-      if dir and dir ~= "" then
-        return dir
-      end
+  if not resolved and valid and type(name) == "string" and name ~= "" then
+    local dir = vim.fn.fnamemodify(name, ":p:h")
+    if dir and dir ~= "" then
+      resolved = dir
     end
   end
-  return vim.fn.getcwd()
+  if not resolved then
+    resolved = vim.fn.getcwd()
+  end
+
+  if valid and name ~= "" then
+    state.root_cache[bufnr] = { name = name, root = resolved }
+  end
+  return resolved
 end
 
 local function file_hash_for(bufnr)
@@ -74,7 +90,13 @@ local function file_hash_for(bufnr)
   if name == "" then
     return "buf" .. tostring(bufnr)
   end
-  return vim.fn.sha256(name):sub(1, 16)
+  local cached = state.hash_cache[bufnr]
+  if cached and cached.name == name then
+    return cached.hash
+  end
+  local hash = vim.fn.sha256(name):sub(1, 16)
+  state.hash_cache[bufnr] = { name = name, hash = hash }
+  return hash
 end
 
 local function cancel_timer(map, bufnr)
@@ -97,6 +119,8 @@ local function cancel_all_timers()
     cancel_timer(state.timers, b)
     next_generation(b)
   end
+  state.root_cache = {}
+  state.hash_cache = {}
 end
 
 --- Explicit legacy-compatible buffer scan (manual when `opts.hunk_scoped == false`).
@@ -372,6 +396,20 @@ function M.open_practice_exercise(exercise_id, opts)
   end
 
   local root = opts.project_root or project_root_for(bufnr)
+  -- Capture live origin ONCE and thread through episode creation + open/render
+  -- (preserves fresh realpath & study-marker checks while avoiding 7x duplicate fs walks).
+  local has_named_buf = type(bufnr) == "number"
+    and bufnr > 0
+    and vim.api.nvim_buf_is_valid(bufnr)
+    and vim.api.nvim_buf_get_name(bufnr) ~= ""
+  local origin = has_named_buf and policy.capture_origin({ bufnr = bufnr })
+    or (type(root) == "string" and root ~= "" and policy.capture_origin({ path = root }) or nil)
+  local resolved_mode = opts.mode
+  if resolved_mode ~= "study" and resolved_mode ~= "work" then
+    resolved_mode = origin and policy.resolve_mode_from_origin(origin, {})
+      or policy.resolve_mode({ bufnr = bufnr, path = root })
+  end
+
   local ep = ladder.new_episode({
     rule_id = ex.id,
     topic_id = ex.topic_id,
@@ -382,13 +420,15 @@ function M.open_practice_exercise(exercise_id, opts)
     bufnr = bufnr,
     file_hash = file_hash_for(bufnr),
     project_root = root,
+    canonical_root = origin and origin.canonical_root or nil,
+    origin_snapshot = origin,
     lnum = lnum,
     end_lnum = lnum,
-    mode = opts.mode,
+    mode = resolved_mode,
     now = opts.now,
   })
   ep = ladder.register_episode(bufnr, ep) or ep
-  return ui.open_card(ep)
+  return ui.open_card(ep, { origin = origin, mode = resolved_mode })
 end
 
 --- Manual inspection at cursor (`<leader>mc`): never jumps to an unrelated distant episode.
@@ -746,6 +786,8 @@ function M.setup(opts)
     callback = function(ev)
       cancel_timer(state.timers, ev.buf)
       state.generations[ev.buf] = nil
+      state.root_cache[ev.buf] = nil
+      state.hash_cache[ev.buf] = nil
       ladder.clear_buffer(ev.buf)
       ui.clear_hints(ev.buf)
     end,

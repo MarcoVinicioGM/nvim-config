@@ -38,6 +38,8 @@ local card_state = {
   prev_win = nil,
   active_view = nil, -- "card" | "review" | "ledger" | "keys" | "retrieval" | "test" | nil
   view_seq = 0,
+  configured_buf = nil,
+  configured_ft = nil,
 }
 
 -- ==================== PASSIVE WHISPER SURFACE (L0) ====================
@@ -227,9 +229,11 @@ local function cancel_active_card_state(reason)
   card_state.origin = nil
 end
 
-local function remember_prev_win()
+local function remember_prev_win(existing_win)
   local cur_win = vim.api.nvim_get_current_win()
-  local existing_win = card_win_mgr.get()
+  if existing_win == nil then
+    existing_win = card_win_mgr.get()
+  end
   if vim.api.nvim_win_is_valid(cur_win) and cur_win ~= existing_win then
     card_state.prev_win = cur_win
   end
@@ -296,13 +300,14 @@ end
 function M.show_view(opts)
   opts = opts or {}
   local surface = opts.surface or "card"
-  local preserve_prev = (card_win_mgr.get() ~= nil)
+  local existing_win = card_win_mgr.get()
+  local preserve_prev = (existing_win ~= nil)
   if opts.preserve_prev_win ~= nil then
     preserve_prev = opts.preserve_prev_win
   end
 
   if not preserve_prev then
-    remember_prev_win()
+    remember_prev_win(existing_win or false)
   end
 
   -- Switching away from an active card cancels pending card reveals without losing prev_win.
@@ -314,14 +319,22 @@ function M.show_view(opts)
   card_state.active_view = surface
 
   local buf = card_buf_mgr.get()
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undofile = false
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].modifiable = true
-  card_buf_mgr.set_lines(opts.lines or {})
-  card_buf_mgr.set_filetype(opts.filetype or "markdown")
-  vim.bo[buf].modifiable = false
+  if card_state.configured_buf ~= buf then
+    vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
+    vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
+    vim.api.nvim_set_option_value("undofile", false, { buf = buf })
+    vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
+    card_state.configured_buf = buf
+    card_state.configured_ft = nil
+  end
+  vim.api.nvim_set_option_value("modifiable", true, { buf = buf })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.lines or {})
+  local target_ft = opts.filetype or "markdown"
+  if card_state.configured_ft ~= target_ft then
+    vim.bo[buf].filetype = target_ft
+    card_state.configured_ft = target_ft
+  end
+  vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
 
   local extra_keymaps = opts.extra_keymaps
   if not extra_keymaps then
@@ -400,6 +413,10 @@ local function is_root_switched_for_episode(ep, ep_origin)
   if type(active_buf) == "number" and vim.api.nvim_buf_is_valid(active_buf) then
     local name = vim.api.nvim_buf_get_name(active_buf)
     if name ~= "" then
+      -- Fast-path: active editor buffer IS the episode's own buffer we just captured.
+      if ep_origin and ep_origin.bufnr == active_buf and ep_origin.buf_name == name then
+        return false, ep_origin
+      end
       local cur_origin = policy.capture_origin({ bufnr = active_buf })
       if cur_origin.canonical_root ~= ep_root then
         return true, cur_origin
@@ -414,11 +431,7 @@ end
 
 local function resolve_live_mode(ep, ep_origin)
   if ep_origin then
-    local live = policy.resolve_mode({
-      bufnr = (ep.bufnr and ep.bufnr > 0) and ep.bufnr or nil,
-      path = ep.project_root or ep.canonical_root,
-    })
-    return live
+    return policy.resolve_mode_from_origin(ep_origin, {})
   end
   return policy.resolve_mode({ bufnr = ep.bufnr, path = ep.project_root })
 end
@@ -588,16 +601,21 @@ local function action_desc(key, fallback)
   return (row and row.desc) or fallback
 end
 
-render_card = function(ep, extra_notice)
+render_card = function(ep, extra_notice, precomputed)
   local rule = rules.get(ep.rule_id)
   if not rule then
     vim.notify("Coach: unknown rule " .. tostring(ep.rule_id), vim.log.levels.WARN)
     return false, "unknown_rule"
   end
 
-  local ep_origin = resolve_episode_origin(ep)
-  local mode = resolve_live_mode(ep, ep_origin)
-  local root_switched = is_root_switched_for_episode(ep, ep_origin)
+  local ep_origin = (precomputed and precomputed.origin ~= nil) and precomputed.origin or resolve_episode_origin(ep)
+  local mode = (precomputed and precomputed.mode) or resolve_live_mode(ep, ep_origin)
+  local root_switched
+  if precomputed and precomputed.root_switched ~= nil then
+    root_switched = precomputed.root_switched
+  else
+    root_switched = is_root_switched_for_episode(ep, ep_origin)
+  end
 
   local raw_lvl = math.max(1, math.min(ep.view_level or ep.level or 1, 5))
   local has_cached_work_answer = (ep.l5_text ~= nil and ep.l5_text ~= "")
@@ -803,15 +821,6 @@ render_card = function(ep, extra_notice)
     table.concat(status_parts, " | "),
     "**Keys:** " .. table.concat(key_hints, " | "),
   })
-
-  local buf = card_buf_mgr.get()
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undofile = false
-  vim.bo[buf].modifiable = true
-  card_buf_mgr.set_lines(lines)
-  card_buf_mgr.set_filetype("markdown")
-  vim.bo[buf].modifiable = false
 
   card_state.ep = ep
   card_state.origin = ep_origin
@@ -1414,14 +1423,15 @@ function M.open_practice_chooser(opts)
   return true, nil
 end
 
-function M.open_card(ep)
+function M.open_card(ep, opts)
+  opts = opts or {}
   if not ep then
     vim.notify("Coach: no active hint in this buffer.", vim.log.levels.INFO)
     return false, "no_episode"
   end
 
-  local ep_origin = resolve_episode_origin(ep)
-  local mode = resolve_live_mode(ep, ep_origin)
+  local ep_origin = (opts.origin ~= nil) and opts.origin or resolve_episode_origin(ep)
+  local mode = opts.mode or resolve_live_mode(ep, ep_origin)
   local root_switched = is_root_switched_for_episode(ep, ep_origin)
   local rule = rules.get(ep.rule_id)
   local has_cached_work_answer = (ep.l5_text ~= nil and ep.l5_text ~= "")
@@ -1436,8 +1446,13 @@ function M.open_card(ep)
     return false, "origin_root_switched"
   end
 
-  ladder.reduce(ep, { type = "open", mode = mode })
-  return render_card(ep)
+  -- Update episode state synchronously and defer non-visual durable disk flush until after render.
+  ladder.reduce(ep, { type = "open", mode = mode }, { defer_ledger = true })
+  return render_card(ep, nil, {
+    origin = ep_origin,
+    mode = mode,
+    root_switched = root_switched,
+  })
 end
 
 -- ==================== MISTAKE LEDGER FLOAT (<leader>ml) ====================

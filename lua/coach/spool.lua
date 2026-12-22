@@ -516,10 +516,14 @@ end
 --- Only call after the segment is flushed (fsync'd) and closed.
 function M.commit_active_segment(base_dir, stream, active_filename, opts)
   opts = opts or {}
-  local ok_dir, dir_err, d = M.ensure_dirs(base_dir, stream)
-  if not ok_dir then
-    record_disk_error(base_dir, stream, dir_err)
-    return nil, dir_err
+  local d = opts._dirs
+  if not (opts._dirs_ensured and d) then
+    local ok_dir, dir_err
+    ok_dir, dir_err, d = M.ensure_dirs(base_dir, stream)
+    if not ok_dir then
+      record_disk_error(base_dir, stream, dir_err)
+      return nil, dir_err
+    end
   end
   local src = join_path(d.active, active_filename)
   local st = fs_stat(src)
@@ -562,6 +566,8 @@ function M.write_raw_segment(base_dir, stream, raw_content, opts)
   end
   return M.commit_active_segment(base_dir, stream, active_name, {
     ready_name = opts.ready_name,
+    _dirs_ensured = true,
+    _dirs = d,
   })
 end
 

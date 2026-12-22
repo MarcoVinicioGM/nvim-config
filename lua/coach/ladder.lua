@@ -571,7 +571,16 @@ function M.new_episode(opts)
   end
 
   local canonical_root = nil
-  if type(opts.canonical_root) == "string" and opts.canonical_root ~= "" then
+  local snap = opts.origin_snapshot
+  if
+    type(snap) == "table"
+    and snap.policy_version == policy.get_policy_version()
+    and type(snap.canonical_root) == "string"
+    and snap.canonical_root ~= ""
+    and (opts.canonical_root == nil or opts.canonical_root == snap.canonical_root)
+  then
+    canonical_root = snap.canonical_root
+  elseif type(opts.canonical_root) == "string" and opts.canonical_root ~= "" then
     canonical_root = policy.canonicalize_path(opts.canonical_root) or opts.canonical_root
   elseif type(opts.project_root) == "string" and opts.project_root ~= "" then
     canonical_root = policy.canonicalize_path(opts.project_root)
@@ -751,13 +760,25 @@ local function emit_event(ep, payload, opts, emitted_out)
   table.insert(emitted_out, rec)
 
   if not opts or opts.record_ledger ~= false then
-    pcall(ledger.record, payload, function(ok)
+    local on_write_done = function(ok)
       if not ok then
         -- A pending or lost record means unknown (never lowers assistance below hint/assisted).
         ep.record_unknown = true
         ep.assistance = policy.max_assistance(ep.assistance, "unknown")
       end
-    end)
+    end
+    if opts and opts.defer_ledger == true and vim and vim.schedule then
+      local spool_dir = ledger.get_spool_dir()
+      local mirror_path = ledger.get_path()
+      vim.schedule(function()
+        pcall(ledger.record_prebuilt, rec, on_write_done, {
+          spool_dir = spool_dir,
+          mirror_path = mirror_path,
+        })
+      end)
+    else
+      pcall(ledger.record_prebuilt, rec, on_write_done)
+    end
   end
   return rec
 end
@@ -875,6 +896,7 @@ function M.reduce(ep, action, opts)
   local emit_opts = {
     now = now,
     record_ledger = (action.record_ledger ~= nil) and action.record_ledger or opts.record_ledger,
+    defer_ledger = (action.defer_ledger == true) or (opts.defer_ledger == true),
   }
 
   -- 1. SURFACE (L0 opportunity)

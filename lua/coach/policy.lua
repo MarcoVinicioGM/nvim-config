@@ -604,6 +604,7 @@ local state = {
   plane_mode_override = nil, -- boolean | nil (falls back to COACH_PLANE_MODE)
   pending_paths = {}, -- [normalized_path] = true (unresolved async realpath)
   realpath_cache = {}, -- [normalized_path] = canonical_path
+  project_hash_cache = {}, -- [installation_id .. "::" .. canonical_or_norm_root] = hex12
   installation_id_cache = nil,
   installation_id_dir = nil,
   session_id = nil,
@@ -1082,17 +1083,26 @@ function M.project_hash(root)
     input = "unknown"
   end
   local salted = M.installation_id() .. "::" .. input
+  local cached = state.project_hash_cache[salted]
+  if cached then
+    return cached
+  end
+  local out
   if vim and vim.fn and vim.fn.sha256 then
     local ok, h = pcall(vim.fn.sha256, salted)
     if ok and type(h) == "string" and #h >= 12 then
-      return h:sub(1, 12):lower()
+      out = h:sub(1, 12):lower()
     end
   end
-  local hash = 5381
-  for i = 1, #salted do
-    hash = ((hash * 33) + salted:byte(i)) % 4294967296
+  if not out then
+    local hash = 5381
+    for i = 1, #salted do
+      hash = ((hash * 33) + salted:byte(i)) % 4294967296
+    end
+    out = string.format("%012x", hash)
   end
-  return string.format("%012x", hash)
+  state.project_hash_cache[salted] = out
+  return out
 end
 
 -- ==================== USER-OWNED PERSONAL ROOTS & ORIGIN AUTHORITY ====================
@@ -1231,6 +1241,7 @@ function M.reset()
   state.plane_mode_override = nil
   state.pending_paths = {}
   state.realpath_cache = {}
+  state.project_hash_cache = {}
   state.installation_id_cache = nil
   state.installation_id_dir = nil
   state.session_id = nil
@@ -1442,6 +1453,56 @@ function M.classify_origin(opts)
   }
 end
 
+--- Derive effective coach mode ("study" | "work") from an already-computed origin/classification
+--- table without re-running `classify_origin()` or redundant filesystem walks.
+function M.resolve_mode_from_origin(cls, opts)
+  opts = opts or {}
+  if opts.mode == "study" then
+    return "study"
+  end
+  if type(cls) ~= "table" then
+    return M.resolve_mode(opts)
+  end
+
+  if cls.root_class == "personal" then
+    if not opts.ignore_session_override and state.session_mode_override == "study" then
+      return "study"
+    end
+    if not opts.ignore_session_override and state.session_mode_override == "work" and not state.root_mode_overrides[cls.canonical_root] then
+      -- classify_origin already set cls.mode = "study" iff a study marker was present (or opts.mode == "study").
+      if cls.mode ~= "study" then
+        return "work"
+      end
+    end
+    return cls.mode
+  end
+
+  if cls.root_class == "employer" then
+    return "study"
+  end
+
+  if cls.canonical_path and has_study_marker(cls.canonical_path, nil, opts.study_markers) then
+    return "study"
+  end
+
+  if cls.canonical_path then
+    local direct_override = state.root_mode_overrides[cls.canonical_path]
+    if direct_override == "study" or direct_override == "work" then
+      return direct_override
+    end
+  end
+
+  if not opts.ignore_session_override and (state.session_mode_override == "study" or state.session_mode_override == "work") then
+    return state.session_mode_override
+  end
+
+  if opts.mode == "work" then
+    return "work"
+  end
+
+  return "study"
+end
+
 --- Resolve effective coach mode ("study" | "work") for a buffer/path/root without
 --- relying on any sticky global detected_mode.
 --- NOTE: A session/local mode override NEVER grants AI/network/export permission on
@@ -1478,49 +1539,7 @@ function M.resolve_mode(opts)
     study_markers = opts.study_markers,
   })
 
-  -- If the path is inside a configured personal root, classify_origin already resolved
-  -- study markers and per-root overrides authoritatively.
-  if cls.root_class == "personal" then
-    if not opts.ignore_session_override and state.session_mode_override == "study" then
-      return "study"
-    end
-    if not opts.ignore_session_override and state.session_mode_override == "work" and not state.root_mode_overrides[cls.canonical_root] then
-      -- Only honor session-level work override when no root override contradicts it and no study marker exists.
-      if not has_study_marker(cls.canonical_path, cls.canonical_root, opts.study_markers) then
-        return "work"
-      end
-    end
-    return cls.mode
-  end
-
-  -- Employer roots always stay in study mode.
-  if cls.root_class == "employer" then
-    return "study"
-  end
-
-  -- Check study markers on unknown paths too (e.g., fixture study roots).
-  if cls.canonical_path and has_study_marker(cls.canonical_path, nil, opts.study_markers) then
-    return "study"
-  end
-
-  -- Per-root override on an explicit canonical_path if set directly (e.g. via set_root_mode_override).
-  if cls.canonical_path then
-    local direct_override = state.root_mode_overrides[cls.canonical_path]
-    if direct_override == "study" or direct_override == "work" then
-      return direct_override
-    end
-  end
-
-  if not opts.ignore_session_override and (state.session_mode_override == "study" or state.session_mode_override == "work") then
-    return state.session_mode_override
-  end
-
-  if opts.mode == "work" then
-    return "work"
-  end
-
-  -- Unknown/unresolved C# roots default to study.
-  return "study"
+  return M.resolve_mode_from_origin(cls, opts)
 end
 
 -- ==================== ASSISTANCE & DISCLOSURE POLICY (P05) ====================

@@ -174,10 +174,10 @@ function M.project_for_export(rec, capabilities)
   return policy.project_event_v1(rec, capabilities)
 end
 
---- Append an event durably via coach.spool (immutable segment committed after fsync+close).
---- Calls cb(ok, err, info) on completion so callers can mark lost/failed writes as `unknown`.
-function M.record(fields, cb)
-  local rec = M.build_record(fields)
+--- Persist an already-built EventRecord durably via coach.spool.
+--- Supports optional `write_opts.spool_dir` / `write_opts.mirror_path` for deferred writes.
+function M.record_prebuilt(rec, cb, write_opts)
+  write_opts = write_opts or {}
   local ok_val, val_err = policy.validate_event_record(rec)
   if not ok_val then
     if cb then
@@ -196,8 +196,8 @@ function M.record(fields, cb)
     return rec
   end
 
-  local dir = M.get_spool_dir()
-  local mirror_path = M.get_path()
+  local dir = write_opts.spool_dir or M.get_spool_dir()
+  local mirror_path = write_opts.mirror_path or M.get_path()
   state.summary_cache = nil
 
   local ok_sp, sp_err, sp_info = spool.append(dir, "events", line .. "\n", {
@@ -223,6 +223,13 @@ function M.record(fields, cb)
   end
 
   return rec
+end
+
+--- Append an event durably via coach.spool (immutable segment committed after fsync+close).
+--- Calls cb(ok, err, info) on completion so callers can mark lost/failed writes as `unknown`.
+function M.record(fields, cb)
+  local rec = M.build_record(fields)
+  return M.record_prebuilt(rec, cb)
 end
 
 --- Append a validated catalog concept record durably via coach.spool.
