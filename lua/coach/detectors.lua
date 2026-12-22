@@ -1,49 +1,172 @@
 -- coach/detectors.lua
--- Tier 0 local detectors ($0, <5ms):
---   1. Live Roslyn/Roslynator diagnostics (vim.diagnostic.get) mapped via rules.lua
---   2. Treesitter c_sharp queries (vim.treesitter.query.parse) when parser is installed
---   3. Pure-Lua fallback scanner so offline / parser-less environments still detect habits
---   4. Optional gitsigns hunk scoping so legacy untouched lines never spam
+-- Bounded, analyzer-backed C# detector boundary (v4 P07):
+--   * Regex-as-analyzer linting removed (no pure-Lua pattern scanner, no synthetic TS codes).
+--   * Separate entry points:
+--       1. Eligible ranges: async `git diff --unified=0 -- :(literal)<relpath>` against index
+--          (zero padding; fail-closed on no Git, clean, untracked, deletion-only, stale, failed).
+--       2. Automatic save scan (`scan_eligible`): intersects eligible ranges with current,
+--          attributable analyzer diagnostics for automatic codes only (CA2000, CA1001, CS0108, CS0114).
+--       3. Manual inspection (`inspect_manual`): works without Git/LSP/parser; optional Tree-sitter
+--          syntax range only (never manufactures CA/CS codes).
+--   * Strict Neovim 0.10.4 API floor (vim.system, vim.lsp.get_clients, vim.schedule_wrap).
 
 local M = {}
 
 local rules = require("coach.rules")
 
-local DISPOSABLE_TYPES = {
-  FileStream = true,
-  StreamReader = true,
-  StreamWriter = true,
-  MemoryStream = true,
-  BufferedStream = true,
-  BinaryReader = true,
-  BinaryWriter = true,
-  CryptoStream = true,
-  GZipStream = true,
-  DeflateStream = true,
-  HttpClient = true,
-  HttpResponseMessage = true,
-  HttpRequestMessage = true,
-  SqlConnection = true,
-  SqlCommand = true,
-  SqlDataReader = true,
-  DbConnection = true,
-  DbCommand = true,
-  CancellationTokenSource = true,
-  SemaphoreSlim = true,
-  ManualResetEventSlim = true,
-  AutoResetEvent = true,
-  Mutex = true,
-  Timer = true,
-  TcpClient = true,
-  UdpClient = true,
-  Socket = true,
-  Process = true,
-  StringReader = true,
-  StringWriter = true,
+-- ==================== CONSTANTS & LIMITS ====================
+
+M.MAX_BUFFER_LINES = 5000
+M.MAX_CHANGED_LINES = 100
+M.MAX_LINE_LENGTH = 2000
+M.MAX_DIAGNOSTICS = 500
+
+-- Automatic save surface is restricted strictly to these four reviewed analyzer codes.
+-- IDE0063 (style preference for existing `using`) is explicitly excluded.
+M.AUTOMATIC_CODES = {
+  CA2000 = true,
+  CA1001 = true,
+  CS0108 = true,
+  CS0114 = true,
 }
 
-local ts_queries_cache = nil
+local GENERATED_SUFFIXES = {
+  ".g.cs",
+  ".g.i.cs",
+  ".designer.cs",
+  ".generated.cs",
+  ".assemblyattributes.cs",
+}
+
+local ANALYZER_SOURCE_PATTERNS = {
+  "roslyn",
+  "dotnet",
+  "csharp",
+  "c#",
+  "omnisharp",
+  "microsoft%.codeanalysis",
+  "easy_dotnet",
+  "compiler",
+  "analyzer",
+}
+
 local ts_available_cache = nil
+
+-- ==================== PATH & HASH HELPERS ====================
+
+local function normalize_path(p)
+  if type(p) ~= "string" or p == "" then
+    return ""
+  end
+  local out = p:gsub("\\", "/")
+  if #out > 1 then
+    out = out:gsub("/+$", "")
+  end
+  return out
+end
+
+local function make_anchor(rule_id, line_text, symbol)
+  local trimmed = (line_text or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  local raw = tostring(rule_id) .. "|" .. tostring(symbol or "") .. "|" .. trimmed:sub(1, 80)
+  if vim and vim.fn and vim.fn.sha256 then
+    local ok, h = pcall(vim.fn.sha256, raw)
+    if ok and type(h) == "string" and #h > 0 then
+      return h:sub(1, 16)
+    end
+  end
+  local hash = 5381
+  for i = 1, #raw do
+    hash = ((hash * 33) + raw:byte(i)) % 4294967296
+  end
+  return string.format("%08x", hash)
+end
+
+local function relative_path_under(root, full_path)
+  local nr = normalize_path(root)
+  local np = normalize_path(full_path)
+  if nr == "" or np == "" then
+    return nil
+  end
+  -- Exact directory boundary check (prevents sibling prefix bugs).
+  local prefix = nr .. "/"
+  if np:sub(1, #prefix) == prefix then
+    return np:sub(#prefix + 1)
+  end
+  -- Case-insensitive fallback for Windows drive roots.
+  if nr:match("^[A-Za-z]:") and np:lower():sub(1, #prefix) == prefix:lower() then
+    return np:sub(#prefix + 1)
+  end
+  return nil
+end
+
+-- ==================== GENERATED & SIZE GUARDS ====================
+
+function M.is_generated_path(path)
+  local np = normalize_path(path):lower()
+  if np == "" then
+    return false
+  end
+  if np:find("/obj/", 1, true) or np:find("/bin/", 1, true) then
+    return true
+  end
+  local basename = np:match("([^/]+)$") or np
+  if basename == "assemblyinfo.cs" then
+    return true
+  end
+  for _, suffix in ipairs(GENERATED_SUFFIXES) do
+    if #basename >= #suffix and basename:sub(-#suffix) == suffix then
+      return true
+    end
+  end
+  return false
+end
+
+function M.is_generated_buffer(bufnr)
+  if not (vim and vim.api and vim.api.nvim_buf_is_valid(bufnr)) then
+    return false
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if M.is_generated_path(name) then
+    return true
+  end
+  local ok_lines, head = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, 20, false)
+  if ok_lines and type(head) == "table" then
+    for _, line in ipairs(head) do
+      local lower = tostring(line):lower()
+      if lower:find("<auto-generated", 1, true) or lower:find("<autogenerated", 1, true) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+--- Fast bounded size check (<0.2ms on 5000 lines).
+--- Returns ok (boolean), skip_reason (string|nil).
+function M.check_buffer_limits(bufnr, opts)
+  opts = opts or {}
+  if not (vim and vim.api and vim.api.nvim_buf_is_valid(bufnr)) then
+    return false, "invalid_buffer"
+  end
+  local max_lines = opts.max_lines or M.MAX_BUFFER_LINES
+  local max_line_len = opts.max_line_len or M.MAX_LINE_LENGTH
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  if count > max_lines then
+    return false, "file_too_large"
+  end
+  local ok_lines, lines = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, count, false)
+  if not ok_lines then
+    return false, "read_failed"
+  end
+  for _, line in ipairs(lines) do
+    if #line > max_line_len then
+      return false, "line_too_long"
+    end
+  end
+  return true, nil
+end
+
+-- ==================== TREESITTER SYNTAX RANGE (OPTIONAL) ====================
 
 function M.has_treesitter_csharp()
   if ts_available_cache ~= nil then
@@ -58,770 +181,106 @@ function M.has_treesitter_csharp()
   return ok
 end
 
-local function make_anchor(rule_id, line_text, symbol)
-  local trimmed = (line_text or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-  local raw = rule_id .. "|" .. (symbol or "") .. "|" .. trimmed:sub(1, 80)
-  if vim and vim.fn and vim.fn.sha256 then
-    local ok, h = pcall(vim.fn.sha256, raw)
-    if ok and type(h) == "string" then
-      return h:sub(1, 16)
-    end
+--- Optional Tree-sitter enclosing syntax range for manual inspection.
+--- Never manufactures CA/CS diagnostic codes.
+function M.syntax_range_at(bufnr, lnum)
+  if not M.has_treesitter_csharp() then
+    return nil
   end
-  -- Pure-Lua deterministic fallback hash (djb2)
-  local hash = 5381
-  for i = 1, #raw do
-    hash = ((hash * 33) + raw:byte(i)) % 4294967296
+  if not (vim and vim.api and vim.api.nvim_buf_is_valid(bufnr)) then
+    return nil
   end
-  return string.format("%08x", hash)
-end
-
-local function make_finding(rule_id, lnum, col, end_lnum, end_col, message, source, symbol, line_text)
-  local rule = rules.get(rule_id)
+  local ok_p, parser = pcall(vim.treesitter.get_parser, bufnr, "c_sharp")
+  if not ok_p or not parser then
+    return nil
+  end
+  local ok_t, trees = pcall(parser.parse, parser)
+  if not ok_t or not trees or not trees[1] then
+    return nil
+  end
+  local root = trees[1]:root()
+  if not root then
+    return nil
+  end
+  local row = math.max(0, tonumber(lnum) or 0)
+  local ok_n, node = pcall(root.named_descendant_for_range, root, row, 0, row, 0)
+  if not ok_n or not node then
+    return nil
+  end
+  local sr, sc, er, ec = node:range()
   return {
-    rule_id = rule_id,
-    habit = rule and rule.habit or "general",
-    lnum = math.max(0, lnum or 0),
-    col = math.max(0, col or 0),
-    end_lnum = math.max(0, end_lnum or lnum or 0),
-    end_col = math.max(0, end_col or col or 0),
-    message = message or (rule and rule.levels[0]) or rule_id,
-    source = source or "pattern",
-    symbol = symbol,
-    anchor = make_anchor(rule_id, line_text or message, symbol),
+    type = node:type(),
+    start_l = sr,
+    start_c = sc,
+    end_l = er,
+    end_c = ec,
   }
 end
 
--- ==================== 1. ROSLYN / DIAGNOSTICS ====================
+-- ==================== ELIGIBLE RANGES (ASYNC GIT, ZERO PADDING) ====================
 
-function M.scan_roslyn(bufnr, coach_ns)
-  local findings = {}
-  if not (vim and vim.diagnostic and vim.diagnostic.get) then
-    return findings
+--- Parse `git diff --unified=0` output strictly for new-side added/replaced ranges.
+--- Deletion-only hunks (`+N,0`) are ignored. Returns 0-indexed inclusive ranges.
+function M.parse_unified_diff_ranges(diff_text)
+  local ranges = {}
+  local changed_lines = 0
+  local saw_deletion = false
+
+  if type(diff_text) ~= "string" or diff_text == "" then
+    return { ranges = ranges, changed_lines = 0, saw_deletion = false }
   end
-  local ok_lines, lines = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, -1, false)
-  lines = ok_lines and lines or {}
 
-  local diags = vim.diagnostic.get(bufnr)
-  for _, d in ipairs(diags or {}) do
-    if not coach_ns or d.namespace ~= coach_ns then
-      local rule = rules.by_roslyn_code(d.code)
-      if rule then
-        local line_text = lines[(d.lnum or 0) + 1] or ""
-        table.insert(
-          findings,
-          make_finding(
-            rule.id,
-            d.lnum or 0,
-            d.col or 0,
-            d.end_lnum or d.lnum or 0,
-            d.end_col or d.col or 0,
-            d.message,
-            "roslyn",
-            type(d.code) == "string" and d.code or rule.id,
-            line_text
-          )
-        )
+  for line in (diff_text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    local new_start_s, new_count_s = line:match("^@@ %-%d+,?%d* %+(%d+),?(%d*) @@")
+    if new_start_s then
+      local new_start = tonumber(new_start_s)
+      local new_count = (new_count_s ~= "" and tonumber(new_count_s)) or 1
+      if new_count > 0 and new_start and new_start >= 1 then
+        local start_l = new_start - 1
+        local end_l = start_l + new_count - 1
+        table.insert(ranges, { start_l = start_l, end_l = end_l })
+        changed_lines = changed_lines + new_count
+      elseif new_count == 0 then
+        saw_deletion = true
       end
     end
   end
-  return findings
+
+  return {
+    ranges = ranges,
+    changed_lines = changed_lines,
+    saw_deletion = saw_deletion,
+  }
 end
 
--- ==================== 2. TREESITTER c_sharp ====================
-
-local TS_QUERY_SPECS = {
-  undisposed_local = [[
-    (local_declaration_statement
-      (variable_declaration
-        (variable_declarator
-          (object_creation_expression
-            type: (_) @type_name))) @decl) @stmt
-  ]],
-  async_void = [[
-    (method_declaration
-      (modifier) @mod
-      returns: (predefined_type) @ret
-      name: (identifier) @name) @method
-  ]],
-  sync_over_async = [[
-    (member_access_expression
-      name: (identifier) @member) @access
-  ]],
-  broad_empty_catch = [[
-    (catch_clause) @catch
-  ]],
-  rethrow_ex = [[
-    (catch_clause
-      (catch_declaration
-        name: (identifier) @ex_name)
-      body: (block) @body) @catch
-  ]],
-  null_forgiving_op = [[
-    (postfix_unary_expression) @postfix
-  ]],
-  mutable_struct = [[
-    (struct_declaration
-      name: (identifier) @struct_name) @struct_decl
-  ]],
-  complex_method = [[
-    (method_declaration
-      name: (identifier) @method_name
-      body: (block) @body) @method
-  ]],
-}
-
-local function get_ts_queries()
-  if ts_queries_cache then
-    return ts_queries_cache
+--- Strict zero-padding membership check.
+--- Returns false on nil, empty, or non-table ranges (never widens scope).
+function M.range_contains(lnum, ranges)
+  if type(ranges) ~= "table" or #ranges == 0 then
+    return false
   end
-  ts_queries_cache = {}
-  if not M.has_treesitter_csharp() then
-    return ts_queries_cache
+  local line = tonumber(lnum)
+  if line == nil then
+    return false
   end
-  for id, src in pairs(TS_QUERY_SPECS) do
-    local ok, q = pcall(vim.treesitter.query.parse, "c_sharp", src)
-    if ok and q then
-      ts_queries_cache[id] = q
-    end
-  end
-  return ts_queries_cache
-end
-
-local function node_text(node, source)
-  if not node then
-    return ""
-  end
-  local ok, txt = pcall(vim.treesitter.get_node_text, node, source)
-  return ok and txt or ""
-end
-
-local function has_ancestor_type(node, target_type)
-  local cur = node and node:parent()
-  while cur do
-    if cur:type() == target_type then
+  for _, r in ipairs(ranges) do
+    if r.start_l ~= nil and r.end_l ~= nil and line >= r.start_l and line <= r.end_l then
       return true
     end
-    cur = cur:parent()
   end
   return false
 end
 
-local function scan_treesitter_root(root, source, lines)
-  local findings = {}
-  local queries = get_ts_queries()
-
-  -- CA2000: undisposed local disposable
-  if queries.undisposed_local then
-    for _, match in queries.undisposed_local:iter_matches(root, source, 0, -1) do
-      local stmt_node, type_node
-      for id, node in pairs(match) do
-        local name = queries.undisposed_local.captures[id]
-        if name == "stmt" then
-          stmt_node = node
-        elseif name == "type_name" then
-          type_node = node
-        end
-      end
-      if stmt_node and type_node then
-        local tname = node_text(type_node, source):match("([%w_]+)$") or ""
-        local stmt_txt = node_text(stmt_node, source)
-        if
-          DISPOSABLE_TYPES[tname]
-          and not stmt_txt:match("^%s*using%s+")
-          and not stmt_txt:match("^%s*await%s+using%s+")
-          and not has_ancestor_type(stmt_node, "using_statement")
-        then
-          local sr, sc, er, ec = stmt_node:range()
-          table.insert(
-            findings,
-            make_finding(
-              "CA2000",
-              sr,
-              sc,
-              er,
-              ec,
-              string.format("Undisposed %s allocation", tname),
-              "treesitter",
-              tname,
-              lines[sr + 1] or stmt_txt
-            )
-          )
-        end
-      end
-    end
-  end
-
-  -- VSTHRD100: async void (excluding EventArgs handlers)
-  if queries.async_void then
-    local seen_methods = {}
-    for _, match in queries.async_void:iter_matches(root, source, 0, -1) do
-      local method_node, mod_node, ret_node, name_node
-      for id, node in pairs(match) do
-        local cname = queries.async_void.captures[id]
-        if cname == "method" then
-          method_node = node
-        elseif cname == "mod" then
-          mod_node = node
-        elseif cname == "ret" then
-          ret_node = node
-        elseif cname == "name" then
-          name_node = node
-        end
-      end
-      if method_node and mod_node and ret_node then
-        local sr, sc, er, ec = method_node:range()
-        if not seen_methods[sr] and node_text(mod_node, source) == "async" and node_text(ret_node, source) == "void" then
-          local mtxt = node_text(method_node, source)
-          if not mtxt:find("EventArgs", 1, true) then
-            seen_methods[sr] = true
-            local mname = node_text(name_node, source)
-            table.insert(
-              findings,
-              make_finding(
-                "VSTHRD100",
-                sr,
-                sc,
-                sr,
-                ec,
-                string.format("async void method '%s'", mname),
-                "treesitter",
-                mname,
-                lines[sr + 1] or mtxt
-              )
-            )
-          end
-        end
-      end
-    end
-  end
-
-  -- CA1849: .Result / .Wait() / .GetResult()
-  if queries.sync_over_async then
-    for _, match in queries.sync_over_async:iter_matches(root, source, 0, -1) do
-      local access_node, member_node
-      for id, node in pairs(match) do
-        local cname = queries.sync_over_async.captures[id]
-        if cname == "access" then
-          access_node = node
-        elseif cname == "member" then
-          member_node = node
-        end
-      end
-      if access_node and member_node then
-        local m = node_text(member_node, source)
-        if m == "Result" or m == "Wait" or m == "GetResult" then
-          local sr, sc, er, ec = access_node:range()
-          table.insert(
-            findings,
-            make_finding(
-              "CA1849",
-              sr,
-              sc,
-              er,
-              ec,
-              string.format("Synchronous blocking via .%s", m),
-              "treesitter",
-              m,
-              lines[sr + 1] or ""
-            )
-          )
-        end
-      end
-    end
-  end
-
-  -- CA2200: throw ex; inside catch
-  if queries.rethrow_ex then
-    for _, match in queries.rethrow_ex:iter_matches(root, source, 0, -1) do
-      local ex_node, body_node
-      for id, node in pairs(match) do
-        local cname = queries.rethrow_ex.captures[id]
-        if cname == "ex_name" then
-          ex_node = node
-        elseif cname == "body" then
-          body_node = node
-        end
-      end
-      if ex_node and body_node then
-        local ex_name = node_text(ex_node, source)
-        local body_txt = node_text(body_node, source)
-        if ex_name ~= "" and body_txt:match("throw%s+" .. vim.pesc(ex_name) .. "%s*;") then
-          local sr, sc, er, ec = body_node:range()
-          table.insert(
-            findings,
-            make_finding(
-              "CA2200",
-              sr,
-              sc,
-              er,
-              ec,
-              string.format("Rethrowing '%s' resets stack trace", ex_name),
-              "treesitter",
-              ex_name,
-              lines[sr + 1] or ""
-            )
-          )
-        end
-      end
-    end
-  end
-
-  -- CA1031: empty or broad swallowing catch
-  if queries.broad_empty_catch then
-    for _, match in queries.broad_empty_catch:iter_matches(root, source, 0, -1) do
-      for _, node in pairs(match) do
-        local txt = node_text(node, source)
-        local body = txt:match("(%b{})%s*$") or ""
-        local stripped = body:gsub("//[^\n]*", ""):gsub("/%*.-%*/", ""):gsub("[%s{}]", "")
-        if stripped == "" then
-          local sr, sc, er, ec = node:range()
-          table.insert(
-            findings,
-            make_finding(
-              "CA1031",
-              sr,
-              sc,
-              er,
-              ec,
-              "Empty catch block swallows exceptions",
-              "treesitter",
-              "catch",
-              lines[sr + 1] or ""
-            )
-          )
-        end
-      end
-    end
-  end
-
-  -- COACH_MUTABLE_STRUCT
-  if queries.mutable_struct then
-    for _, match in queries.mutable_struct:iter_matches(root, source, 0, -1) do
-      local snode, nnode
-      for id, node in pairs(match) do
-        local cname = queries.mutable_struct.captures[id]
-        if cname == "struct_decl" then
-          snode = node
-        elseif cname == "struct_name" then
-          nnode = node
-        end
-      end
-      if snode then
-        local stxt = node_text(snode, source)
-        local header = stxt:match("^(.-){") or stxt
-        if not header:match("%f[%w]readonly%f[%W]") and (stxt:match(";%s*set%s*;") or stxt:match("get;%s*set;")) then
-          local sr, sc, er, ec = snode:range()
-          local sname = node_text(nnode, source)
-          table.insert(
-            findings,
-            make_finding(
-              "COACH_MUTABLE_STRUCT",
-              sr,
-              sc,
-              sr,
-              ec,
-              string.format("Mutable struct '%s'", sname),
-              "treesitter",
-              sname,
-              lines[sr + 1] or ""
-            )
-          )
-        end
-      end
-    end
-  end
-
-  -- CA1502: method length > 50 lines
-  if queries.complex_method then
-    for _, match in queries.complex_method:iter_matches(root, source, 0, -1) do
-      local mnode, nnode
-      for id, node in pairs(match) do
-        local cname = queries.complex_method.captures[id]
-        if cname == "method" then
-          mnode = node
-        elseif cname == "method_name" then
-          nnode = node
-        end
-      end
-      if mnode then
-        local sr, sc, er, ec = mnode:range()
-        if (er - sr + 1) > 50 then
-          local mname = node_text(nnode, source)
-          table.insert(
-            findings,
-            make_finding(
-              "CA1502",
-              sr,
-              sc,
-              sr,
-              ec,
-              string.format("Method '%s' spans %d lines (>50)", mname, er - sr + 1),
-              "treesitter",
-              mname,
-              lines[sr + 1] or ""
-            )
-          )
-        end
-      end
-    end
-  end
-
-  return findings
-end
-
--- ==================== 3. PURE-LUA PATTERN SCANNER ====================
--- Deterministic fallback when Treesitter c_sharp parser is not installed,
--- and complementary coverage for rules without TS queries (e.g. CA1827, CS0108, IDE1006).
-
-local function strip_comments_and_strings(line)
-  local s = line:gsub("//.*$", "")
-  s = s:gsub('"(.-)"', '""')
-  return s
-end
-
-function M.scan_lines(lines)
-  local findings = {}
-  local in_block_comment = false
-  local in_class_name = nil
-  local class_implements_disposable = false
-  local class_line = 0
-  local class_disposable_field_flagged = false
-
-  local in_struct = false
-  local struct_readonly = false
-  local struct_name = nil
-  local struct_line = 0
-  local struct_flagged = false
-  local struct_brace_depth = 0
-
-  local catch_ex_name = nil
-  local catch_brace_depth = 0
-  local brace_depth = 0
-
-  local pending_test_attr = false
-
-  for idx, raw_line in ipairs(lines) do
-    local lnum = idx - 1
-    local line = raw_line
-
-    -- Minimal multi-line block comment handling
-    if in_block_comment then
-      local close_pos = line:find("*/", 1, true)
-      if close_pos then
-        in_block_comment = false
-        line = line:sub(close_pos + 2)
-      else
-        line = ""
-      end
-    end
-    line = line:gsub("/%*.-%*/", "")
-    local open_pos = line:find("/*", 1, true)
-    if open_pos then
-      in_block_comment = true
-      line = line:sub(1, open_pos - 1)
-    end
-
-    local code = strip_comments_and_strings(line)
-
-    -- Track test attributes on preceding lines so IDE1006 skips test names like Method_WhenX_ReturnsY
-    if code:match("^%s*%[%s*Fact") or code:match("^%s*%[%s*Theory") or code:match("^%s*%[%s*Test") then
-      pending_test_attr = true
-    elseif code:match("%S") and not code:match("^%s*%[") then
-      -- Reset after evaluating current declaration line below
-    end
-
-    -- Class header tracking for CA1001
-    local cname, base_list = code:match("%f[%w]class%s+([%w_]+)%s*(.*)")
-    if cname then
-      in_class_name = cname
-      class_line = lnum
-      class_implements_disposable = (base_list or ""):find("IDisposable", 1, true) ~= nil
-      class_disposable_field_flagged = false
-    end
-
-    -- Struct header tracking for COACH_MUTABLE_STRUCT
-    local s_prefix, sname = code:match("^(.-)%f[%w]struct%s+([%w_]+)")
-    if sname then
-      in_struct = true
-      struct_readonly = (s_prefix or ""):match("%f[%w]readonly%f[%W]") ~= nil
-      struct_name = sname
-      struct_line = lnum
-      struct_flagged = false
-      struct_brace_depth = brace_depth
-    end
-
-    -- 1. CA2000: new <DisposableType>(...) without `using` or `return`
-    for new_type in code:gmatch("new%s+([%w_]+)%s*%(") do
-      if DISPOSABLE_TYPES[new_type] then
-        local is_using = code:match("%f[%w]using%s+") ~= nil
-        local is_return = code:match("^%s*return%s+") ~= nil
-        local is_field_assign = code:match("^%s*_[%w_]+%s*=") ~= nil or code:match("^%s*this%.") ~= nil
-        if not is_using and not is_return and not is_field_assign then
-          local col = (raw_line:find("new%s+" .. new_type) or 1) - 1
-          table.insert(
-            findings,
-            make_finding(
-              "CA2000",
-              lnum,
-              col,
-              lnum,
-              #raw_line,
-              string.format("Undisposed %s allocation", new_type),
-              "pattern",
-              new_type,
-              raw_line
-            )
-          )
-        end
-      end
-    end
-
-    -- 2. CA1001: class owns a disposable field without implementing IDisposable
-    if in_class_name and not class_implements_disposable and not class_disposable_field_flagged then
-      local field_type = code:match("^%s*private%s+readonly%s+([%w_]+)%s+[%w_]+")
-        or code:match("^%s*private%s+([%w_]+)%s+_[%w_]+")
-      if field_type and DISPOSABLE_TYPES[field_type] then
-        class_disposable_field_flagged = true
-        table.insert(
-          findings,
-          make_finding(
-            "CA1001",
-            class_line,
-            0,
-            lnum,
-            #raw_line,
-            string.format("Class '%s' owns disposable field of type %s", in_class_name, field_type),
-            "pattern",
-            in_class_name,
-            raw_line
-          )
-        )
-      end
-    end
-
-    -- 3. VSTHRD100: async void (excluding EventArgs event handlers)
-    local av_name = code:match("%f[%w]async%s+void%s+([%w_]+)%s*%(")
-    if av_name and not code:find("EventArgs", 1, true) then
-      local col = (raw_line:find("async") or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "VSTHRD100",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          string.format("async void method '%s'", av_name),
-          "pattern",
-          av_name,
-          raw_line
-        )
-      )
-    end
-
-    -- 4. CA1849: .Result / .Wait() / .GetAwaiter().GetResult()
-    local sync_member = code:match("%.%(?Result%)?%f[^%w_]")
-      and "Result"
-      or (code:match("%.Wait%s*%(") and "Wait")
-      or (code:match("%.GetAwaiter%(%)%.GetResult%s*%(") and "GetResult")
-    if sync_member then
-      local col = (raw_line:find("%." .. sync_member) or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "CA1849",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          string.format("Sync-over-async blocking via .%s", sync_member),
-          "pattern",
-          sync_member,
-          raw_line
-        )
-      )
-    end
-
-    -- 5. CA2200 & CA1031: catch blocks
-    local c_ex = code:match("%f[%w]catch%s*%([^%)]*%s+([%w_]+)%s*%)")
-    if c_ex then
-      catch_ex_name = c_ex
-      catch_brace_depth = brace_depth
-    end
-    if catch_ex_name and code:match("%f[%w]throw%s+" .. catch_ex_name .. "%s*;") then
-      local col = (raw_line:find("throw") or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "CA2200",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          string.format("throw %s; resets stack trace", catch_ex_name),
-          "pattern",
-          catch_ex_name,
-          raw_line
-        )
-      )
-    end
-    if code:match("%f[%w]catch%s*%(?[^%)]*%)?%s*{%s*}") then
-      local col = (raw_line:find("catch") or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "CA1031",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          "Empty catch block swallows exceptions",
-          "pattern",
-          "catch",
-          raw_line
-        )
-      )
-    end
-
-    -- 6. COACH_NULL_FORGIVING: postfix `!` suppression (avoid `!=`)
-    if code:match("[%w_%)%]]!%s*[%.%;%,%)%[]") then
-      local col = (raw_line:find("[%w_%)%]]!") or 1)
-      table.insert(
-        findings,
-        make_finding(
-          "COACH_NULL_FORGIVING",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          "Null-forgiving operator (!) silences flow analysis",
-          "pattern",
-          "!",
-          raw_line
-        )
-      )
-    end
-
-    -- 7. CS0108: explicit `new` member hiding on public/protected member
-    local vis, mname = code:match("^%s*(public)%s+new%s+[%w_<>,%[%]]+%s+([%w_]+)")
-    if not vis then
-      vis, mname = code:match("^%s*(protected)%s+new%s+[%w_<>,%[%]]+%s+([%w_]+)")
-    end
-    if vis and mname then
-      local col = (raw_line:find("new") or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "CS0108",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          string.format("Member '%s' uses 'new' hiding instead of virtual/override", mname),
-          "pattern",
-          mname,
-          raw_line
-        )
-      )
-    end
-
-    -- 8. COACH_MUTABLE_STRUCT: public setter or mutable field inside non-readonly struct
-    if in_struct and not struct_readonly and not struct_flagged then
-      if code:match("get%s*;%s*set%s*;") or code:match("^%s*public%s+[%w_<>,]+%s+[%w_]+%s*[;=]") then
-        if not code:match("%f[%w]readonly%f[%W]") and not code:match("%f[%w]const%f[%W]") then
-          struct_flagged = true
-          table.insert(
-            findings,
-            make_finding(
-              "COACH_MUTABLE_STRUCT",
-              struct_line,
-              0,
-              lnum,
-              #raw_line,
-              string.format("Mutable struct '%s'", struct_name or "struct"),
-              "pattern",
-              struct_name,
-              raw_line
-            )
-          )
-        end
-      end
-    end
-
-    -- 9. CA1827: .Count() > 0 / == 0 / != 0 / >= 1
-    if
-      code:match("%.Count%s*%(%s*%)%s*[><=!]+%s*0%f[^%d]")
-      or code:match("%.Count%s*%(%s*%)%s*>=%s*1%f[^%d]")
-      or code:match("0%s*[<>]=?%s*[%w_%.]+%.Count%s*%(%s*%)")
-    then
-      local col = (raw_line:find("%.Count") or 1) - 1
-      table.insert(
-        findings,
-        make_finding(
-          "CA1827",
-          lnum,
-          col,
-          lnum,
-          #raw_line,
-          "Use .Any() or .Count property instead of .Count() > 0",
-          "pattern",
-          "Count()",
-          raw_line
-        )
-      )
-    end
-
-    -- 10. IDE1006: public method starting with lowercase (skip test methods)
-    if not pending_test_attr then
-      local pub_name = code:match("^%s*public%s+[%w_<>,%?%[%]]+%s+([a-z][%w_]*)%s*%(")
-      if pub_name and pub_name ~= "class" and pub_name ~= "struct" and pub_name ~= "record" then
-        local col = (raw_line:find(pub_name, 1, true) or 1) - 1
-        table.insert(
-          findings,
-          make_finding(
-            "IDE1006",
-            lnum,
-            col,
-            lnum,
-            #raw_line,
-            string.format("Public method '%s' should use PascalCase", pub_name),
-            "pattern",
-            pub_name,
-            raw_line
-          )
-        )
-      end
-    end
-
-    if code:match("%S") and not code:match("^%s*%[") then
-      pending_test_attr = false
-    end
-
-    -- Update brace depth tracking
-    local _, opens = code:gsub("{", "")
-    local _, closes = code:gsub("}", "")
-    brace_depth = math.max(0, brace_depth + opens - closes)
-    if catch_ex_name and brace_depth <= catch_brace_depth and closes > 0 then
-      catch_ex_name = nil
-    end
-    if in_struct and brace_depth <= struct_brace_depth and closes > 0 then
-      in_struct = false
-    end
-  end
-
-  return findings
-end
-
--- ==================== HUNK SCOPING & MERGE ====================
-
+--- Read-only cached gitsigns hint (no revision token). Never widens scope, zero padding.
+--- Returns {} (empty table) on missing, empty, or deletion-only input.
 function M.get_hunk_ranges(bufnr)
   local ok, gs = pcall(require, "gitsigns")
   if not ok or type(gs.get_hunks) ~= "function" then
-    return nil
+    return {}
   end
   local ok_h, hunks = pcall(gs.get_hunks, bufnr)
   if not ok_h or type(hunks) ~= "table" or #hunks == 0 then
-    return nil
+    return {}
   end
   local ranges = {}
   for _, h in ipairs(hunks) do
@@ -831,73 +290,362 @@ function M.get_hunk_ranges(bufnr)
       table.insert(ranges, { start_l = start_l, end_l = end_l })
     end
   end
-  return #ranges > 0 and ranges or nil
+  return ranges
 end
 
-local function in_hunk(lnum, ranges, pad)
-  if not ranges then
-    return true
+--- Async Git diff against the index for tracked, unstaged added/replaced lines only.
+--- Uses literal pathspec (`:(literal)relpath`) and argv array (no shell concatenation).
+--- Calls `cb(ranges, skip_reason)` on the main loop via `vim.schedule_wrap`.
+--- Always fails closed (`{}`) on no Git, clean, untracked, deletion-only, stale, or failed diff.
+function M.get_eligible_ranges_async(bufnr, root, opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
   end
-  pad = pad or 2
-  for _, r in ipairs(ranges) do
-    if lnum >= (r.start_l - pad) and lnum <= (r.end_l + pad) then
+  opts = opts or {}
+  cb = cb or function() end
+
+  local function finish(ranges, reason)
+    vim.schedule(function()
+      cb(ranges or {}, reason)
+    end)
+  end
+
+  if not (vim and vim.api and vim.api.nvim_buf_is_valid(bufnr)) then
+    finish({}, "invalid_buffer")
+    return nil
+  end
+  if type(root) ~= "string" or root == "" then
+    finish({}, "no_git")
+    return nil
+  end
+
+  local full_path = vim.api.nvim_buf_get_name(bufnr)
+  local rel_path = opts.rel_path or relative_path_under(root, full_path)
+  if not rel_path or rel_path == "" then
+    finish({}, "outside_root")
+    return nil
+  end
+
+  local captured_tick = opts.changedtick or vim.api.nvim_buf_get_changedtick(bufnr)
+  local max_changed = opts.max_changed_lines or M.MAX_CHANGED_LINES
+  local is_stale = opts.is_stale
+
+  local cmd = {
+    "git",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--unified=0",
+    "--",
+    ":(literal)" .. rel_path,
+  }
+
+  local ok_sys, handle = pcall(
+    vim.system,
+    cmd,
+    { cwd = root, text = true },
+    vim.schedule_wrap(function(res)
+      if not vim.api.nvim_buf_is_valid(bufnr) then
+        cb({}, "invalid_buffer")
+        return
+      end
+      if is_stale and is_stale() then
+        cb({}, "stale")
+        return
+      end
+      if vim.api.nvim_buf_get_changedtick(bufnr) ~= captured_tick then
+        cb({}, "stale")
+        return
+      end
+      if not res or res.code ~= 0 then
+        local stderr = tostring(res and res.stderr or ""):lower()
+        if stderr:find("not a git repository", 1, true) then
+          cb({}, "no_git")
+        else
+          cb({}, "git_failed")
+        end
+        return
+      end
+      local stdout = res.stdout or ""
+      if stdout == "" then
+        cb({}, "clean_or_untracked")
+        return
+      end
+      local parsed = M.parse_unified_diff_ranges(stdout)
+      if #parsed.ranges == 0 then
+        cb({}, parsed.saw_deletion and "deletion_only" or "no_added_lines")
+        return
+      end
+      if parsed.changed_lines > max_changed then
+        cb({}, "too_many_changed_lines")
+        return
+      end
+      cb(parsed.ranges, nil)
+    end)
+  )
+
+  if not ok_sys then
+    finish({}, "no_git")
+    return nil
+  end
+  return handle
+end
+
+-- ==================== ATTRIBUTABLE ANALYZER DIAGNOSTICS ====================
+
+local function matches_analyzer_name(name)
+  if type(name) ~= "string" or name == "" then
+    return false
+  end
+  local lower = name:lower()
+  for _, pat in ipairs(ANALYZER_SOURCE_PATTERNS) do
+    if lower:find(pat) then
       return true
     end
   end
   return false
 end
 
-local function merge_dedup(lists)
-  local out = {}
-  local seen = {}
-  for _, list in ipairs(lists) do
-    for _, f in ipairs(list or {}) do
-      local key = f.rule_id .. ":" .. tostring(f.lnum)
-      if not seen[key] then
-        seen[key] = true
-        table.insert(out, f)
+--- Extract raw diagnostic code while keeping it distinct from Coach concept IDs.
+function M.extract_code(diag)
+  if type(diag) ~= "table" then
+    return nil
+  end
+  local c = diag.code
+  if type(c) == "string" and c ~= "" then
+    return c
+  end
+  if type(c) == "table" and type(c.value) == "string" and c.value ~= "" then
+    return c.value
+  end
+  return nil
+end
+
+local function attached_analyzer_namespaces(bufnr)
+  local ns_map = {}
+  local has_client = false
+  if not (vim and vim.lsp and vim.lsp.get_clients) then
+    return ns_map, false
+  end
+  local ok_c, clients = pcall(vim.lsp.get_clients, { bufnr = bufnr })
+  if not ok_c or type(clients) ~= "table" then
+    return ns_map, false
+  end
+  for _, client in ipairs(clients) do
+    if matches_analyzer_name(client.name) then
+      has_client = true
+      if vim.lsp.diagnostic and vim.lsp.diagnostic.get_namespace then
+        local ok_ns, ns_id = pcall(vim.lsp.diagnostic.get_namespace, client.id)
+        if ok_ns and ns_id ~= nil then
+          ns_map[ns_id] = client.name
+        end
       end
     end
   end
-  table.sort(out, function(a, b)
+  return ns_map, has_client
+end
+
+--- Verify diagnostic attribution and code eligibility before accepting a finding.
+--- Returns ok (bool), rule (table|nil), raw_code (string|nil), analyzer_id (string|nil).
+function M.is_attributable_analyzer_diagnostic(d, bufnr, opts, ns_cache)
+  opts = opts or {}
+  if type(d) ~= "table" then
+    return false, nil, nil, nil
+  end
+  if opts.coach_ns and d.namespace == opts.coach_ns then
+    return false, nil, nil, nil
+  end
+  if type(d.source) == "string" and d.source:lower() == "coach" then
+    return false, nil, nil, nil
+  end
+
+  local raw_code = M.extract_code(d)
+  if not raw_code then
+    return false, nil, nil, nil
+  end
+
+  local automatic = (opts.automatic ~= false)
+  if automatic and not M.AUTOMATIC_CODES[raw_code] then
+    return false, nil, raw_code, nil
+  end
+
+  local rule = rules.by_roslyn_code(raw_code)
+  if not rule then
+    return false, nil, raw_code, nil
+  end
+
+  -- Verify namespace/client/source attribution.
+  local analyzer_id = nil
+  if type(opts.allowed_namespaces) == "table" and d.namespace ~= nil then
+    if not opts.allowed_namespaces[d.namespace] then
+      return false, nil, raw_code, nil
+    end
+    analyzer_id = tostring(opts.allowed_namespaces[d.namespace])
+  end
+
+  local client_ns_map, has_client
+  if ns_cache then
+    client_ns_map, has_client = ns_cache.map, ns_cache.has_client
+  else
+    client_ns_map, has_client = attached_analyzer_namespaces(bufnr)
+  end
+
+  if opts.require_attached_client == true and not has_client then
+    return false, nil, raw_code, nil
+  end
+
+  if not analyzer_id then
+    if d.namespace ~= nil and client_ns_map[d.namespace] then
+      analyzer_id = client_ns_map[d.namespace]
+    elseif matches_analyzer_name(d.source) then
+      analyzer_id = tostring(d.source):lower()
+    else
+      return false, nil, raw_code, nil
+    end
+  end
+
+  return true, rule, raw_code, analyzer_id
+end
+
+local function make_finding(rule, d, raw_code, analyzer_id, line_text)
+  local lnum = math.max(0, d.lnum or 0)
+  local col = math.max(0, d.col or 0)
+  local end_lnum = math.max(lnum, d.end_lnum or lnum)
+  local end_col = math.max(0, d.end_col or col)
+  return {
+    rule_id = rule.id,
+    original_code = raw_code, -- kept distinct from Coach rule/concept ID
+    habit = rule.habit or "general",
+    lnum = lnum,
+    col = col,
+    end_lnum = end_lnum,
+    end_col = end_col,
+    message = d.message or (rule.levels and rule.levels[0]) or rule.id,
+    source = "roslyn",
+    analyzer_id = analyzer_id,
+    namespace = d.namespace,
+    severity = d.severity,
+    has_native_diag = true, -- native analyzer diagnostic already explains the line
+    symbol = raw_code,
+    anchor = make_anchor(rule.id, line_text or d.message, raw_code),
+  }
+end
+
+--- Scan attributable Roslyn/analyzer diagnostics on `bufnr`.
+--- Bounded by `MAX_DIAGNOSTICS`. Never reads regex patterns.
+--- Returns findings (table), skip_reason (string|nil).
+function M.scan_roslyn(bufnr, coach_ns, opts)
+  opts = opts or {}
+  local findings = {}
+  if not (vim and vim.diagnostic and vim.diagnostic.get) then
+    return findings, "diagnostics_unavailable"
+  end
+  if not (vim.api and vim.api.nvim_buf_is_valid(bufnr)) then
+    return findings, "invalid_buffer"
+  end
+
+  local diags = vim.diagnostic.get(bufnr) or {}
+  local max_diags = opts.max_diagnostics or M.MAX_DIAGNOSTICS
+  if #diags > max_diags then
+    return findings, "too_many_diagnostics"
+  end
+
+  local client_ns_map, has_client = attached_analyzer_namespaces(bufnr)
+  local ns_cache = { map = client_ns_map, has_client = has_client }
+
+  local check_opts = {
+    coach_ns = coach_ns or opts.coach_ns,
+    automatic = opts.automatic,
+    allowed_namespaces = opts.allowed_namespaces,
+    require_attached_client = opts.require_attached_client,
+  }
+
+  local ok_lines, lines = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, -1, false)
+  lines = ok_lines and lines or {}
+
+  for _, d in ipairs(diags) do
+    local ok, rule, raw_code, analyzer_id = M.is_attributable_analyzer_diagnostic(d, bufnr, check_opts, ns_cache)
+    if ok then
+      local line_text = lines[(d.lnum or 0) + 1] or ""
+      table.insert(findings, make_finding(rule, d, raw_code, analyzer_id, line_text))
+    end
+  end
+
+  table.sort(findings, function(a, b)
     if a.lnum ~= b.lnum then
       return a.lnum < b.lnum
     end
+    if a.col ~= b.col then
+      return a.col < b.col
+    end
     return a.rule_id < b.rule_id
   end)
-  return out
+
+  return findings, nil
 end
 
--- ==================== PUBLIC API ====================
+-- ==================== SEPARATED PUBLIC ENTRY POINTS ====================
 
---- Pure-function scan over C# source text (works offline & headless without plugins).
-function M.scan_text(source, opts)
+--- 1. Automatic save scan: intersect eligible new-side ranges with attributable analyzer diagnostics.
+---    Zero padding; fails closed (returns `{}`) if ranges are missing or empty.
+function M.scan_eligible(bufnr, eligible_ranges, opts)
   opts = opts or {}
-  if type(source) ~= "string" or source == "" then
-    return {}
-  end
-  local lines = {}
-  for line in (source .. "\n"):gmatch("(.-)\n") do
-    table.insert(lines, line)
+  if type(eligible_ranges) ~= "table" or #eligible_ranges == 0 then
+    return {}, "no_eligible_ranges"
   end
 
-  local ts_findings = {}
-  if M.has_treesitter_csharp() and vim.treesitter.get_string_parser then
-    local ok_p, parser = pcall(vim.treesitter.get_string_parser, source, "c_sharp")
-    if ok_p and parser then
-      local ok_t, trees = pcall(parser.parse, parser)
-      if ok_t and trees and trees[1] then
-        ts_findings = scan_treesitter_root(trees[1]:root(), source, lines)
-      end
+  local scan_opts = {
+    coach_ns = opts.coach_ns,
+    automatic = (opts.automatic ~= false),
+    allowed_namespaces = opts.allowed_namespaces,
+    require_attached_client = opts.require_attached_client,
+    max_diagnostics = opts.max_diagnostics,
+  }
+  local findings, skip_reason = M.scan_roslyn(bufnr, opts.coach_ns, scan_opts)
+  if skip_reason then
+    return {}, skip_reason
+  end
+
+  local filtered = {}
+  for _, f in ipairs(findings) do
+    if M.range_contains(f.lnum, eligible_ranges) then
+      f.in_hunk = true
+      table.insert(filtered, f)
     end
   end
-
-  local pat_findings = M.scan_lines(lines)
-  return merge_dedup({ ts_findings, pat_findings })
+  return filtered, nil
 end
 
---- Scan an open Neovim buffer: Roslyn diagnostics + Treesitter/pattern detectors,
---- optionally filtered to modified git hunks.
+--- 2. Explicit manual inspection at cursor (`<leader>mc`).
+---    Works without Git, LSP, or Tree-sitter. Never runs regex linting.
+---    Returns { findings = ..., syntax_range = ... }.
+function M.inspect_manual(bufnr, lnum, opts)
+  opts = opts or {}
+  local target_lnum = math.max(0, tonumber(lnum) or 0)
+  local findings, skip_reason = M.scan_roslyn(bufnr, opts.coach_ns, {
+    automatic = false, -- allow manual-only catalog codes (e.g. CA2200) on explicit request
+    allowed_namespaces = opts.allowed_namespaces,
+    require_attached_client = opts.require_attached_client,
+    max_diagnostics = opts.max_diagnostics,
+  })
+  local at_cursor = {}
+  for _, f in ipairs(findings) do
+    if target_lnum >= f.lnum and target_lnum <= (f.end_lnum or f.lnum) then
+      table.insert(at_cursor, f)
+    end
+  end
+  return {
+    findings = at_cursor,
+    all_findings = findings,
+    syntax_range = M.syntax_range_at(bufnr, target_lnum),
+    skip_reason = skip_reason,
+  }
+end
+
+--- 3. Legacy-compatible buffer scan (no regex linting, never widens on missing/empty ranges).
+---    Explicit `opts.hunk_scoped == false` performs a manual analyzer-only diagnostic scan.
 function M.scan_buffer(bufnr, opts)
   opts = opts or {}
   bufnr = bufnr or 0
@@ -905,38 +653,25 @@ function M.scan_buffer(bufnr, opts)
     return {}
   end
 
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local roslyn_findings = M.scan_roslyn(bufnr, opts.coach_ns)
-
-  local ts_findings = {}
-  if M.has_treesitter_csharp() then
-    local ok_p, parser = pcall(vim.treesitter.get_parser, bufnr, "c_sharp")
-    if ok_p and parser then
-      local ok_t, trees = pcall(parser.parse, parser)
-      if ok_t and trees and trees[1] then
-        ts_findings = scan_treesitter_root(trees[1]:root(), bufnr, lines)
-      end
-    end
+  if opts.hunk_scoped == false then
+    local findings = M.scan_roslyn(bufnr, opts.coach_ns, {
+      automatic = (opts.automatic == true),
+      allowed_namespaces = opts.allowed_namespaces,
+      require_attached_client = opts.require_attached_client,
+      max_diagnostics = opts.max_diagnostics,
+    })
+    return findings
   end
 
-  local pat_findings = M.scan_lines(lines)
-  local merged = merge_dedup({ roslyn_findings, ts_findings, pat_findings })
+  -- Scoped mode: NEVER widen when eligible_ranges are missing or empty.
+  local findings = M.scan_eligible(bufnr, opts.eligible_ranges, opts)
+  return findings
+end
 
-  if opts.hunk_scoped ~= false then
-    local ranges = M.get_hunk_ranges(bufnr)
-    if ranges then
-      local filtered = {}
-      for _, f in ipairs(merged) do
-        f.in_hunk = in_hunk(f.lnum, ranges, opts.hunk_pad or 2)
-        if f.in_hunk then
-          table.insert(filtered, f)
-        end
-      end
-      return filtered
-    end
-  end
-
-  return merged
+--- Regex linting removed in v4 P07. Retained as an empty stub for staged diff caller compatibility
+--- until P11 updates `coach/diff_coach.lua`.
+function M.scan_text(_source, _opts)
+  return {}
 end
 
 return M

@@ -24,6 +24,7 @@ local ledger_win_mgr = ui_helpers.create_window_manager(ledger_buf_mgr)
 
 local badge_state = {
   counts = {}, -- [bufnr] = N
+  published_sigs = {}, -- [bufnr] = canonical signature string of last published diagnostic set
   pulsed_until = 0,
 }
 
@@ -44,46 +45,128 @@ local function repaint_lualine()
   end)
 end
 
---- Publish HINT-severity diagnostics ONLY (never opens floats or toasts).
-function M.publish_hints(bufnr, episodes)
+local function diag_signature(bufnr, diags)
+  if not diags or #diags == 0 then
+    return ""
+  end
+  local parts = {}
+  for _, d in ipairs(diags) do
+    table.insert(
+      parts,
+      string.format(
+        "%d:%d:%d:%d:%d:%s:%s",
+        bufnr,
+        d.lnum or 0,
+        d.col or 0,
+        d.end_lnum or 0,
+        d.end_col or 0,
+        tostring(d.severity or 0),
+        tostring(d.message or "")
+      )
+    )
+  end
+  table.sort(parts)
+  return table.concat(parts, "\n")
+end
+
+--- Publish neutral L0 HINT-severity diagnostics ONLY when they add information and changed
+--- since the last publication. Never opens floats or toasts; never leaks rule code/topic/star.
+--- Prefers badge-only when native analyzer diagnostics already explain the line.
+--- Returns true if diagnostics or badge state actually changed, false if no-op.
+function M.publish_hints(bufnr, episodes, opts)
+  opts = opts or {}
   if not vim.api.nvim_buf_is_valid(bufnr) then
-    return
+    return false
+  end
+
+  local now = opts.now
+  if ladder.is_quiet(now) then
+    return M.clear_all_hints()
   end
 
   local diags = {}
+  local badge_count = 0
   for _, ep in ipairs(episodes or {}) do
-    local rule = rules.get(ep.rule_id)
-    local msg = (rule and rule.levels[0]) or ep.message or ep.rule_id
-    local prefix = ep.blind_spot_match and "★ " or ""
-    table.insert(diags, {
-      bufnr = bufnr,
-      lnum = ep.lnum or 0,
-      col = ep.col or 0,
-      end_lnum = ep.end_lnum or ep.lnum or 0,
-      end_col = ep.end_col or ep.col or 0,
-      severity = vim.diagnostic.severity.HINT,
-      source = "coach",
-      code = ep.rule_id,
-      message = string.format("%sCoach [%s]: %s", prefix, ep.rule_id, msg),
-    })
+    badge_count = badge_count + 1
+    -- §5 step 4: prefer badge only when native diagnostics already explain the line.
+    if not (ep.has_native_diag == true or opts.badge_only == true) then
+      table.insert(diags, {
+        bufnr = bufnr,
+        lnum = ep.lnum or 0,
+        col = ep.col or 0,
+        end_lnum = ep.end_lnum or ep.lnum or 0,
+        end_col = ep.end_col or ep.col or 0,
+        severity = vim.diagnostic.severity.HINT,
+        source = "coach",
+        code = "coach_hint",
+        message = "Question available (<leader>mc)",
+      })
+    end
   end
 
-  vim.diagnostic.set(M.ns, bufnr, diags, {})
+  local new_sig = diag_signature(bufnr, diags)
+  local prev_sig = badge_state.published_sigs[bufnr] or ""
+  local prev_count = badge_state.counts[bufnr] or 0
 
-  local prev = badge_state.counts[bufnr] or 0
-  badge_state.counts[bufnr] = #diags
-  if #diags > prev and ladder.can_pulse_badge() then
-    badge_state.pulsed_until = os.time() + 10
+  -- Compare before setting or resetting to avoid repeated publication.
+  local diags_changed = (new_sig ~= prev_sig)
+  local badge_changed = (badge_count ~= prev_count)
+
+  if not diags_changed and not badge_changed then
+    return false
+  end
+
+  if diags_changed then
+    if #diags == 0 then
+      vim.diagnostic.reset(M.ns, bufnr)
+    else
+      vim.diagnostic.set(M.ns, bufnr, diags, {})
+    end
+    badge_state.published_sigs[bufnr] = new_sig
+  end
+
+  badge_state.counts[bufnr] = badge_count
+  if badge_count > prev_count and ladder.can_pulse_badge(now) then
+    local pulse_now = type(now) == "number" and now or os.time()
+    badge_state.pulsed_until = pulse_now + 10
   end
   repaint_lualine()
+  return true
 end
 
 function M.clear_hints(bufnr)
-  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
-    vim.diagnostic.reset(M.ns, bufnr)
-    badge_state.counts[bufnr] = 0
+  if not bufnr then
+    return false
   end
+  local had_diag = (badge_state.published_sigs[bufnr] or "") ~= ""
+  local had_badge = (badge_state.counts[bufnr] or 0) > 0
+  if not had_diag and not had_badge then
+    return false
+  end
+  if vim.api.nvim_buf_is_valid(bufnr) and had_diag then
+    vim.diagnostic.reset(M.ns, bufnr)
+  end
+  badge_state.published_sigs[bufnr] = nil
+  badge_state.counts[bufnr] = nil
   repaint_lualine()
+  return true
+end
+
+function M.clear_all_hints()
+  local changed = false
+  local seen = {}
+  for b, _ in pairs(badge_state.published_sigs) do
+    seen[b] = true
+  end
+  for b, _ in pairs(badge_state.counts) do
+    seen[b] = true
+  end
+  for b, _ in pairs(seen) do
+    if M.clear_hints(b) then
+      changed = true
+    end
+  end
+  return changed
 end
 
 -- ==================== LUALINE BADGE ====================
@@ -708,7 +791,7 @@ render_card = function(ep, extra_notice)
         vim.ui.select(
           {
             "1: This occurrence only",
-            "2: This rule in this repo (.coach-ignore.json)",
+            "2: This rule in this repo (local data)",
             "3: Mute rule globally for 30 days",
           },
           { prompt = "Dismiss scope for " .. rule.id .. ":" },
@@ -952,6 +1035,20 @@ end
 
 function M._get_card_buf()
   return card_buf_mgr.buf_id
+end
+
+function M._get_badge_count(bufnr)
+  return badge_state.counts[bufnr] or 0
+end
+
+function M._get_pulsed_until()
+  return badge_state.pulsed_until
+end
+
+function M._reset_ui_state_for_tests()
+  badge_state.counts = {}
+  badge_state.published_sigs = {}
+  badge_state.pulsed_until = 0
 end
 
 return M

@@ -61,6 +61,11 @@ local SUITES = {
     module = "suites.entrypoints",
     desc = "P06: close every study escape across AI, mentor, docs, coach; bind before callbacks; mid-stream flips, root switches, reopen, confirmed single-log work escape",
   },
+  {
+    name = "whisper",
+    module = "suites.whisper",
+    desc = "P07: quiet bounded save path; no feedback or regex linting; eligible ranges; suppression, cooldown boundaries, two buffers, local dismissals, gj/gk",
+  },
 }
 
 local function suite_index()

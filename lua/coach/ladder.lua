@@ -17,12 +17,12 @@ local ledger = require("coach.ledger")
 local policy = require("coach.policy")
 
 -- ==================== CONSTANTS ====================
-local PER_RULE_COOLDOWN_SEC = 20 * 60 -- 20 min per (file_hash, rule_id)
+local PER_RULE_COOLDOWN_SEC = 20 * 60 -- 20 min per rule_id across files
 local GLOBAL_HOUR_CAP = 12 -- max 12 proactive nudges per rolling hour
-local MAX_PER_SAVE = 3 -- max 3 distinct findings per save
+local MAX_PER_SAVE = 1 -- at most 1 surfaced finding per buffer on automatic save
 local BADGE_PULSE_COOLDOWN_SEC = 5 * 60 -- max 1 badge pulse per 5 min
 local THRASH_WINDOW_SEC = 30 -- rapid save thrash window
-local THRASH_MAX_SAVES = 3 -- >3 saves in 30s suppresses nudges
+local THRASH_MAX_SAVES = 3 -- 4th save in 30s suppresses nudges for that buffer
 local EPISODE_TTL_SEC = 15 * 60 -- bounded episode lifetime
 local SESSION_CACHE_MAX = 64 -- bounded in-memory session cache (zero disk writes)
 
@@ -61,13 +61,15 @@ local state = {
   quiet_until = 0, -- epoch seconds; math.huge = quiet for session
   active_episodes = {}, -- [bufnr] = { Episode, ... }
   save_timestamps = {}, -- [bufnr] = { epoch, ... }
-  rule_cooldowns = {}, -- ["file_hash:rule_id"] = last_surfaced_epoch
+  rule_cooldowns = {}, -- [rule_id] = last_surfaced_epoch (across files)
   hourly_nudges = {}, -- { epoch, ... }
-  last_badge_pulse = 0,
+  last_badge_pulse = nil,
   dismissed_occurrences = {}, -- ["file_hash:finding_key"] = true
   muted_rules = nil, -- lazy loaded from stdpath("data")/coach/muted-rules.json
-  repo_ignores_cache = {}, -- [root] = { [rule_id] = true }
+  local_repo_ignores = nil, -- lazy loaded from stdpath("data")/coach/repo-ignores.json
+  repo_ignores_cache = {}, -- [canonical_root] = { [rule_id] = true } (merged local + read-only legacy)
   cache_dir_override = nil, -- kept only for path-helper compatibility; answers are never written to disk
+  anchor_ns = nil, -- lazy extmark namespace for live episode anchors
   session_cache = {}, -- [cache_key] = { text, model, level, rule_id, created_at }
   session_cache_order = {}, -- FIFO/LRU eviction queue
   seq = 0,
@@ -98,6 +100,19 @@ end
 local function muted_rules_path()
   local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("data")) or "."
   return join_path(base, "coach", "muted-rules.json")
+end
+
+local function repo_ignores_path()
+  local base = (vim and vim.fn and vim.fn.stdpath and vim.fn.stdpath("data")) or "."
+  return join_path(base, "coach", "repo-ignores.json")
+end
+
+function M.get_repo_ignores_path()
+  return repo_ignores_path()
+end
+
+function M.get_muted_rules_path()
+  return muted_rules_path()
 end
 
 --- Path helper retained for compatibility; answer payloads are kept in memory only (zero disk cache).
@@ -162,19 +177,103 @@ local function get_muted_rules()
   return state.muted_rules
 end
 
+local function get_local_repo_ignores_map()
+  if state.local_repo_ignores == nil then
+    state.local_repo_ignores = load_json_file(repo_ignores_path()) or {}
+  end
+  return state.local_repo_ignores
+end
+
+local function canonical_root_key(root)
+  if type(root) ~= "string" or root == "" then
+    return nil
+  end
+  return policy.canonicalize_path(root) or root
+end
+
 local function get_repo_ignores(root)
   if not root or root == "" then
     return {}
   end
-  if not state.repo_ignores_cache[root] then
-    local data = load_json_file(join_path(root, ".coach-ignore.json")) or {}
+  local ckey = canonical_root_key(root)
+  if not state.repo_ignores_cache[ckey] then
     local set = {}
-    for _, rid in ipairs(data.rules or {}) do
+    -- 1. Read legacy <root>/.coach-ignore.json (READ-ONLY; never write into projects).
+    local legacy = load_json_file(join_path(root, ".coach-ignore.json")) or {}
+    for _, rid in ipairs(legacy.rules or {}) do
       set[rid] = true
     end
-    state.repo_ignores_cache[root] = set
+    -- 2. Merge local preferences stored under stdpath("data")/coach/repo-ignores.json.
+    local local_map = get_local_repo_ignores_map()
+    local local_entry = local_map[ckey] or local_map[root]
+    if type(local_entry) == "table" then
+      for _, rid in ipairs(local_entry.rules or local_entry) do
+        if type(rid) == "string" then
+          set[rid] = true
+        end
+      end
+    end
+    state.repo_ignores_cache[ckey] = set
   end
-  return state.repo_ignores_cache[root]
+  return state.repo_ignores_cache[ckey]
+end
+
+local function get_anchor_ns()
+  if state.anchor_ns == nil and vim and vim.api and vim.api.nvim_create_namespace then
+    state.anchor_ns = vim.api.nvim_create_namespace("coach_anchors")
+  end
+  return state.anchor_ns
+end
+
+local function attach_anchor(ep)
+  if not (ep and vim and vim.api and type(ep.bufnr) == "number" and ep.bufnr > 0 and vim.api.nvim_buf_is_valid(ep.bufnr)) then
+    return
+  end
+  local ns = get_anchor_ns()
+  if not ns then
+    return
+  end
+  local line_count = vim.api.nvim_buf_line_count(ep.bufnr)
+  if line_count <= 0 then
+    return
+  end
+  local row = math.max(0, math.min(tonumber(ep.lnum) or 0, line_count - 1))
+  local ok_e, id = pcall(vim.api.nvim_buf_set_extmark, ep.bufnr, ns, row, 0, {
+    id = ep.extmark_id,
+    right_gravity = true,
+  })
+  if ok_e and id then
+    ep.extmark_id = id
+  end
+end
+
+local function clear_anchor(ep)
+  if not (ep and ep.extmark_id and vim and vim.api and type(ep.bufnr) == "number" and vim.api.nvim_buf_is_valid(ep.bufnr)) then
+    return
+  end
+  local ns = get_anchor_ns()
+  if ns then
+    pcall(vim.api.nvim_buf_del_extmark, ep.bufnr, ns, ep.extmark_id)
+  end
+  ep.extmark_id = nil
+end
+
+function M.sync_anchor(ep)
+  if not (ep and ep.extmark_id and vim and vim.api and type(ep.bufnr) == "number" and vim.api.nvim_buf_is_valid(ep.bufnr)) then
+    return nil
+  end
+  local ns = get_anchor_ns()
+  if not ns then
+    return nil
+  end
+  local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, ep.bufnr, ns, ep.extmark_id, {})
+  if ok and type(pos) == "table" and pos[1] ~= nil then
+    local delta = pos[1] - (ep.lnum or 0)
+    ep.lnum = pos[1]
+    ep.end_lnum = math.max(ep.lnum, (ep.end_lnum or ep.lnum) + delta)
+    return ep.lnum
+  end
+  return nil
 end
 
 local function sha256_hex(raw)
@@ -527,6 +626,8 @@ function M.new_episode(opts)
 
     -- Topic & rule metadata
     rule_id = opts.rule_id or "UNKNOWN",
+    original_code = opts.original_code,
+    has_native_diag = opts.has_native_diag == true,
     topic_id = topic_id,
     unit_id = unit_id,
     habit_category = (rule and rule.habit) or opts.habit_category or "general",
@@ -1407,6 +1508,7 @@ function M.reduce(ep, action, opts)
     ep.seq = ep.seq + 1
 
     remove_active_episode(ep)
+    clear_anchor(ep)
 
     local event_type, outcome
     if term == "dismissed_fp" then
@@ -1855,14 +1957,29 @@ function M.dismiss(ep, scope, reason, opts)
     local key = (ep.file_hash or "") .. ":" .. ep.finding_key
     state.dismissed_occurrences[key] = true
   elseif scope == "repo" and ep.project_root and ep.project_root ~= "" then
-    local set = get_repo_ignores(ep.project_root)
+    -- Store repo-scoped ignores under stdpath("data")/coach/repo-ignores.json.
+    -- Legacy <root>/.coach-ignore.json is read-only and NEVER written to.
+    local ckey = canonical_root_key(ep.project_root)
+    local local_map = get_local_repo_ignores_map()
+    local existing = local_map[ckey]
+    local set = {}
+    if type(existing) == "table" then
+      for _, rid in ipairs(existing.rules or existing) do
+        if type(rid) == "string" then
+          set[rid] = true
+        end
+      end
+    end
     set[ep.rule_id] = true
     local list = {}
     for rid, _ in pairs(set) do
       table.insert(list, rid)
     end
     table.sort(list)
-    save_json_file(join_path(ep.project_root, ".coach-ignore.json"), { rules = list })
+    local_map[ckey] = { rules = list, reason = reason, updated_at = now }
+    save_json_file(repo_ignores_path(), local_map)
+    local merged = get_repo_ignores(ep.project_root)
+    merged[ep.rule_id] = true
   elseif scope == "global_30d" then
     local muted = get_muted_rules()
     muted[ep.rule_id] = now + (30 * 86400)
@@ -1908,17 +2025,22 @@ function M.is_thrashing(bufnr, now)
   return count > THRASH_MAX_SAVES
 end
 
-function M.should_suppress_environment(bufnr, now)
+function M.should_suppress_environment(bufnr, now, opts)
+  opts = opts or {}
   now = now_sec(now)
   if M.is_quiet(now) then
     return true, "quiet_mode"
   end
 
-  if vim and vim.fn and vim.fn.mode then
-    local ok_m, mode = pcall(vim.fn.mode)
-    if ok_m and type(mode) == "string" and mode:match("^[iRvV\22c]") then
-      return true, "active_editing_mode"
+  local mode = opts.mode_override
+  if mode == nil and vim and vim.fn and vim.fn.mode then
+    local ok_m, m = pcall(vim.fn.mode)
+    if ok_m and type(m) == "string" then
+      mode = m
     end
+  end
+  if type(mode) == "string" and mode:match("^[iRvV\22ct]") then
+    return true, "active_editing_mode"
   end
 
   if package.loaded.dap then
@@ -1977,27 +2099,44 @@ end
 
 function M.can_pulse_badge(now)
   now = now_sec(now)
-  if (now - state.last_badge_pulse) >= BADGE_PULSE_COOLDOWN_SEC then
+  if state.last_badge_pulse == nil or (now - state.last_badge_pulse) >= BADGE_PULSE_COOLDOWN_SEC then
     state.last_badge_pulse = now
     return true
   end
   return false
 end
 
---- Apply anti-annoyance governor (cooldowns, hourly cap, dismiss memory, priority sort)
---- and return active Episode[] with strictly distinct identities per finding.
+function M.can_surface_rule(rule_id, now)
+  now = now_sec(now)
+  local last_cd = state.rule_cooldowns[rule_id]
+  if last_cd == nil then
+    return true
+  end
+  return (now - last_cd) >= PER_RULE_COOLDOWN_SEC
+end
+
+function M.hourly_nudge_count(now)
+  now = now_sec(now)
+  return prune_hourly_nudges(now)
+end
+
+--- Apply anti-annoyance governor (cooldowns across files, hourly cap, dismiss memory, priority sort)
+--- and return active Episode[], resolved[], suppress_reason, newly_surfaced[].
+--- Verification/reconciliation is separated: pass `ctx.reconcile = true` or call `reconcile_findings` directly.
 function M.process_findings(bufnr, findings, ctx)
   ctx = ctx or {}
   local now = now_sec(ctx.now)
   local file_hash = ctx.file_hash or ("buf" .. tostring(bufnr))
   local project_root = ctx.project_root
 
-  -- Reconcile existing episodes against fresh analyzer output first.
-  local resolved = M.reconcile_findings(bufnr, findings, ctx)
+  local resolved = {}
+  if ctx.reconcile == true then
+    resolved = M.reconcile_findings(bufnr, findings, ctx)
+  end
 
-  local suppressed, reason = M.should_suppress_environment(bufnr, now)
+  local suppressed, reason = M.should_suppress_environment(bufnr, now, { mode_override = ctx.mode_override })
   if suppressed then
-    return state.active_episodes[bufnr] or {}, resolved, reason
+    return state.active_episodes[bufnr] or {}, resolved, reason, {}
   end
 
   local existing_by_key = {}
@@ -2008,6 +2147,7 @@ function M.process_findings(bufnr, findings, ctx)
     table.insert(still_active, ep)
   end
 
+  local active_topic = ctx.active_topic
   -- Deduplicate incoming findings strictly by finding_key (never merge distinct nearby findings).
   local seen_candidate_keys = {}
   local candidates = {}
@@ -2021,40 +2161,44 @@ function M.process_findings(bufnr, findings, ctx)
     then
       seen_candidate_keys[fkey] = true
       local rule = rules.get(f.rule_id)
-      local cd_key = file_hash .. ":" .. f.rule_id
-      local last_cd = state.rule_cooldowns[cd_key] or 0
+      local last_cd = state.rule_cooldowns[f.rule_id]
       local bypass_cd = ctx.ignore_cooldown == true or surfaced_rules_this_save[f.rule_id]
-      if bypass_cd or (now - last_cd) >= PER_RULE_COOLDOWN_SEC then
+      if bypass_cd or last_cd == nil or (now - last_cd) >= PER_RULE_COOLDOWN_SEC then
+        local topic_id = f.topic_id or policy.topic_id_for_rule(f.rule_id, rule)
+        local active_topic_match = (f.active_topic_match == true)
+          or (active_topic ~= nil and active_topic ~= "" and topic_id == active_topic)
         table.insert(candidates, {
           finding = f,
           finding_key = fkey,
+          active_topic_match = active_topic_match,
           blind_spot = rules.has_blind_spot(rule),
-          severity = rule and rule.severity_rank or 1,
           in_hunk = f.in_hunk == true,
         })
       end
     end
   end
 
+  -- §5 step 4 ranking: active topic -> known blind spot -> line -> col -> rule_id.
   table.sort(candidates, function(a, b)
+    if a.active_topic_match ~= b.active_topic_match then
+      return a.active_topic_match
+    end
     if a.blind_spot ~= b.blind_spot then
       return a.blind_spot
-    end
-    if a.severity ~= b.severity then
-      return a.severity > b.severity
-    end
-    if a.in_hunk ~= b.in_hunk then
-      return a.in_hunk
     end
     if a.finding.lnum ~= b.finding.lnum then
       return (a.finding.lnum or 0) < (b.finding.lnum or 0)
     end
-    return (a.finding.col or 0) < (b.finding.col or 0)
+    if (a.finding.col or 0) ~= (b.finding.col or 0) then
+      return (a.finding.col or 0) < (b.finding.col or 0)
+    end
+    return tostring(a.finding.rule_id or "") < tostring(b.finding.rule_id or "")
   end)
 
   local hourly_count = prune_hourly_nudges(now)
   local surfaced_this_save = 0
   local max_per_save = ctx.max_per_save or MAX_PER_SAVE
+  local newly_surfaced = {}
 
   for _, c in ipairs(candidates) do
     if surfaced_this_save >= max_per_save then
@@ -2071,6 +2215,8 @@ function M.process_findings(bufnr, findings, ctx)
       anchor = f.anchor,
       finding_key = c.finding_key,
       rule_id = f.rule_id,
+      original_code = f.original_code,
+      has_native_diag = f.has_native_diag == true,
       lnum = f.lnum,
       col = f.col,
       end_lnum = f.end_lnum,
@@ -2081,7 +2227,7 @@ function M.process_findings(bufnr, findings, ctx)
       origin = ctx.origin or "save",
       cued = (ctx.cued ~= nil) and ctx.cued or true,
       revision = ctx.revision or 0,
-      analyzer_id = ctx.analyzer_id,
+      analyzer_id = f.analyzer_id or ctx.analyzer_id,
       unit_id = f.unit_id or ctx.unit_id,
       topic_id = f.topic_id,
       mode = ctx.mode,
@@ -2089,9 +2235,11 @@ function M.process_findings(bufnr, findings, ctx)
       created_at = now,
     })
 
+    attach_anchor(ep)
     table.insert(still_active, ep)
+    table.insert(newly_surfaced, ep)
     surfaced_rules_this_save[f.rule_id] = true
-    state.rule_cooldowns[file_hash .. ":" .. f.rule_id] = now
+    state.rule_cooldowns[f.rule_id] = now
     table.insert(state.hourly_nudges, now)
     hourly_count = hourly_count + 1
     surfaced_this_save = surfaced_this_save + 1
@@ -2100,7 +2248,7 @@ function M.process_findings(bufnr, findings, ctx)
   end
 
   state.active_episodes[bufnr] = still_active
-  return still_active, resolved, nil
+  return still_active, resolved, nil, newly_surfaced
 end
 
 -- ==================== FRESH ANALYZER RECONCILIATION (SEPARATE TERMINAL STATES) ====================
@@ -2315,9 +2463,10 @@ function M.reset_state_for_tests()
   state.save_timestamps = {}
   state.rule_cooldowns = {}
   state.hourly_nudges = {}
-  state.last_badge_pulse = 0
+  state.last_badge_pulse = nil
   state.dismissed_occurrences = {}
   state.muted_rules = {}
+  state.local_repo_ignores = {}
   state.repo_ignores_cache = {}
   state.cache_dir_override = nil
   state.session_cache = {}

@@ -5,15 +5,15 @@
 -- Line Diagnostics (moved from LazyVim's <leader>cd to avoid conflict)
 vim.keymap.set("n", "<leader>ld", vim.diagnostic.open_float, { desc = "Line Diagnostics" })
 
--- "g" + "j" = Go to Next Error
+-- "g" + "j" = Go to Next Error/Warning (skip HINT/INFO such as Coach hints)
 vim.keymap.set("n", "gj", function()
-  vim.diagnostic.goto_next({ severity = nil }) -- Jumps to any error/warning
+  vim.diagnostic.goto_next({ severity = { min = vim.diagnostic.severity.WARN } })
   vim.cmd("norm! zz") -- Centers the screen on the error
 end, { desc = "Next Error/Warning" })
 
--- "g" + "k" = Go to Previous Error
+-- "g" + "k" = Go to Previous Error/Warning (skip HINT/INFO such as Coach hints)
 vim.keymap.set("n", "gk", function()
-  vim.diagnostic.goto_prev({ severity = nil })
+  vim.diagnostic.goto_prev({ severity = { min = vim.diagnostic.severity.WARN } })
   vim.cmd("norm! zz") -- Centers the screen
 end, { desc = "Prev Error/Warning" })
 

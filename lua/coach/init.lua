@@ -15,15 +15,39 @@ local keymaps = require("coach.keymaps")
 M.config = {
   tutor_url = vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850",
   study_markers = { ".coach-study", "CURRICULUM.md", ".study-mode" },
-  debounce_ms = 400, -- Tier 0/1 scan debounce on save/DiagnosticChanged
+  debounce_ms = 400, -- Bounded save coalesce timer (BufWritePost only; zero DiagnosticChanged/TextChanged)
   hunk_scoped = true,
   whisper_mode = true,
 }
 
 local state = {
   initialized = false,
-  timers = {}, -- [bufnr] = uv_timer (Tier 0/1)
+  timers = {}, -- [bufnr] = uv_timer
+  generations = {}, -- [bufnr] = monotonically increasing integer generation
 }
+
+local function next_generation(bufnr)
+  local g = (state.generations[bufnr] or 0) + 1
+  state.generations[bufnr] = g
+  return g
+end
+
+local function is_csharp_buffer(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  if vim.bo[bufnr].buftype ~= "" then
+    return false
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" then
+    return false
+  end
+  if vim.bo[bufnr].filetype == "cs" then
+    return true
+  end
+  return name:lower():sub(-3) == ".cs"
+end
 
 local function project_root_for(bufnr)
   if vim.fs and vim.fs.root then
@@ -54,7 +78,22 @@ local function cancel_timer(map, bufnr)
   end
 end
 
+local function cancel_all_timers()
+  local bufs = {}
+  for b, _ in pairs(state.timers) do
+    table.insert(bufs, b)
+  end
+  for _, b in ipairs(bufs) do
+    cancel_timer(state.timers, b)
+    next_generation(b)
+  end
+end
+
+--- Explicit legacy-compatible buffer scan (manual when `opts.hunk_scoped == false`).
+--- Fixes Lua `and/or` bug so explicit `hunk_scoped = false` is preserved.
+--- Never widens scope when `hunk_scoped` is true and `eligible_ranges` are absent/empty.
 function M.scan_buffer(bufnr, opts)
+  opts = opts or {}
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return {}
@@ -63,32 +102,212 @@ function M.scan_buffer(bufnr, opts)
     return {}
   end
 
-  local root = project_root_for(bufnr)
+  local root = opts.project_root or project_root_for(bufnr)
   ladder.detect_mode(bufnr, M.config.study_markers)
+
+  local hunk_scoped = M.config.hunk_scoped
+  if opts.hunk_scoped ~= nil then
+    hunk_scoped = opts.hunk_scoped
+  end
 
   local findings = detectors.scan_buffer(bufnr, {
     coach_ns = ui.ns,
-    hunk_scoped = (opts and opts.hunk_scoped ~= nil) and opts.hunk_scoped or M.config.hunk_scoped,
+    hunk_scoped = hunk_scoped,
+    eligible_ranges = opts.eligible_ranges,
+    automatic = opts.automatic,
+    allowed_namespaces = opts.allowed_namespaces,
+    require_attached_client = opts.require_attached_client,
   })
 
   local episodes = ladder.process_findings(bufnr, findings, {
     file_hash = file_hash_for(bufnr),
     project_root = root,
+    origin = hunk_scoped and "save" or "manual",
+    cued = true,
+    max_per_save = opts.max_per_save or 1,
+    active_topic = opts.active_topic,
+    reconcile = opts.reconcile == true,
+    now = opts.now,
+    mode_override = opts.mode_override,
   })
 
-  ui.publish_hints(bufnr, episodes)
+  ui.publish_hints(bufnr, episodes, { now = opts.now })
 
   return episodes
 end
 
-local function schedule_scan(bufnr, is_save)
+--- Bounded automatic save pipeline (separated from manual inspection & verification):
+---   1. Rejects non-C#, generated, oversized, and suppressed contexts BEFORE work.
+---   2. Runs async `git diff --unified=0 -- :(literal)<relpath>` against the index (zero padding).
+---   3. Re-checks staleness (generation + changedtick) and suppression AGAIN BEFORE display.
+---   4. Surfaces at most 1 eligible finding per buffer; zero toasts, focus changes, or AI calls.
+function M.save_scan(bufnr, opts, on_done)
+  if type(opts) == "function" then
+    on_done = opts
+    opts = {}
+  end
+  opts = opts or {}
+  on_done = on_done or function() end
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+
+  local function finish(episodes, skip_reason)
+    on_done(episodes or {}, skip_reason)
+  end
+
+  if not is_csharp_buffer(bufnr) then
+    finish({}, "not_csharp_file")
+    return nil
+  end
+
+  local now = opts.now
+  local suppressed, sup_reason = ladder.should_suppress_environment(bufnr, now, { mode_override = opts.mode_override })
+  if suppressed then
+    if sup_reason == "quiet_mode" then
+      ui.clear_all_hints()
+    end
+    finish(ladder.get_episodes(bufnr), sup_reason)
+    return nil
+  end
+
+  if detectors.is_generated_buffer(bufnr) then
+    finish({}, "generated_file")
+    return nil
+  end
+
+  local ok_lim, lim_reason = detectors.check_buffer_limits(bufnr)
+  if not ok_lim then
+    finish({}, lim_reason)
+    return nil
+  end
+
+  local gen = opts.generation or state.generations[bufnr] or next_generation(bufnr)
+  local tick = opts.changedtick or vim.api.nvim_buf_get_changedtick(bufnr)
+  local root = opts.root or project_root_for(bufnr)
+  local file_hash = file_hash_for(bufnr)
+
+  local function is_stale()
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      return true
+    end
+    if state.generations[bufnr] ~= gen then
+      return true
+    end
+    if vim.api.nvim_buf_get_changedtick(bufnr) ~= tick then
+      return true
+    end
+    return false
+  end
+
+  return detectors.get_eligible_ranges_async(bufnr, root, {
+    changedtick = tick,
+    is_stale = is_stale,
+    rel_path = opts.rel_path,
+    max_changed_lines = opts.max_changed_lines,
+  }, function(ranges, range_reason)
+    if is_stale() then
+      finish({}, "stale")
+      return
+    end
+
+    -- Re-check suppression AGAIN before display!
+    local sup2, sup2_reason = ladder.should_suppress_environment(bufnr, now, { mode_override = opts.mode_override })
+    if sup2 then
+      if sup2_reason == "quiet_mode" then
+        ui.clear_all_hints()
+      end
+      finish(ladder.get_episodes(bufnr), sup2_reason)
+      return
+    end
+
+    if range_reason or #ranges == 0 then
+      finish({}, range_reason or "no_eligible_ranges")
+      return
+    end
+
+    local findings, scan_reason = detectors.scan_eligible(bufnr, ranges, {
+      coach_ns = ui.ns,
+      automatic = true,
+      allowed_namespaces = opts.allowed_namespaces,
+      require_attached_client = opts.require_attached_client,
+    })
+    if scan_reason then
+      finish({}, scan_reason)
+      return
+    end
+
+    local episodes, _, proc_reason = ladder.process_findings(bufnr, findings, {
+      file_hash = file_hash,
+      project_root = root,
+      origin = "save",
+      cued = true,
+      max_per_save = 1,
+      active_topic = opts.active_topic,
+      revision = tick,
+      reconcile = false, -- Verification is separated into M.verify_buffer.
+      now = now,
+      mode_override = opts.mode_override,
+      record_ledger = opts.record_ledger,
+    })
+    if proc_reason then
+      finish(episodes, proc_reason)
+      return
+    end
+
+    ui.publish_hints(bufnr, episodes, { now = now })
+    finish(episodes, nil)
+  end)
+end
+
+--- Separated verification path: explicitly reconciles active episodes against a fresh
+--- analyzer snapshot without widening save scope or inferring `resolved_self`.
+function M.verify_buffer(bufnr, opts)
+  opts = opts or {}
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not vim.api.nvim_buf_is_valid(bufnr) then
-    return
+    return {}
   end
-  if is_save then
-    ladder.record_save(bufnr)
+  local findings = detectors.scan_roslyn(bufnr, ui.ns, {
+    automatic = opts.automatic ~= false,
+    allowed_namespaces = opts.allowed_namespaces,
+    require_attached_client = opts.require_attached_client,
+  })
+  local closed = ladder.reconcile_findings(bufnr, findings, opts)
+  ui.publish_hints(bufnr, ladder.get_episodes(bufnr), { now = opts.now })
+  return closed
+end
+
+local function schedule_save_scan(bufnr, opts)
+  opts = opts or {}
+  if not is_csharp_buffer(bufnr) then
+    return false, "not_csharp_file"
   end
+
+  local now = opts.now
+  local gen = next_generation(bufnr)
   cancel_timer(state.timers, bufnr)
+
+  ladder.record_save(bufnr, now)
+
+  -- Reject BEFORE work (fourth save in 30s suppresses this buffer; never replays later).
+  local suppressed, sup_reason = ladder.should_suppress_environment(bufnr, now, { mode_override = opts.mode_override })
+  if suppressed then
+    if sup_reason == "quiet_mode" then
+      ui.clear_all_hints()
+    end
+    return false, sup_reason
+  end
+
+  if detectors.is_generated_buffer(bufnr) then
+    return false, "generated_file"
+  end
+
+  local ok_lim, lim_reason = detectors.check_buffer_limits(bufnr)
+  if not ok_lim then
+    return false, lim_reason
+  end
+
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local root = project_root_for(bufnr)
 
   local timer = vim.uv.new_timer()
   state.timers[bufnr] = timer
@@ -97,22 +316,49 @@ local function schedule_scan(bufnr, is_save)
     0,
     vim.schedule_wrap(function()
       cancel_timer(state.timers, bufnr)
-      if vim.api.nvim_buf_is_valid(bufnr) then
-        M.scan_buffer(bufnr)
+      if not vim.api.nvim_buf_is_valid(bufnr) then
+        return
       end
+      if state.generations[bufnr] ~= gen then
+        return
+      end
+      if vim.api.nvim_buf_get_changedtick(bufnr) ~= tick then
+        return
+      end
+      M.save_scan(bufnr, {
+        generation = gen,
+        changedtick = tick,
+        root = root,
+        now = now,
+        mode_override = opts.mode_override,
+      })
     end)
   )
+  return true, nil
 end
 
 -- ==================== KEYMAP ACTIONS ====================
 
+--- Manual inspection at cursor (`<leader>mc`): never jumps to an unrelated distant episode.
 function M.open_card_at_cursor()
   local bufnr = vim.api.nvim_get_current_buf()
   local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local ep = ladder.find_episode_near(bufnr, lnum)
-  if not ep and vim.bo[bufnr].filetype == "cs" then
-    M.scan_buffer(bufnr, { hunk_scoped = false })
-    ep = ladder.find_episode_near(bufnr, lnum)
+  local ep = ladder.find_episode_at(bufnr, lnum, 0)
+  if not ep and is_csharp_buffer(bufnr) then
+    local manual = detectors.inspect_manual(bufnr, lnum, { coach_ns = ui.ns })
+    if manual and manual.findings and #manual.findings > 0 then
+      local f = manual.findings[1]
+      local eps = ladder.process_findings(bufnr, { f }, {
+        file_hash = file_hash_for(bufnr),
+        project_root = project_root_for(bufnr),
+        origin = "manual",
+        cued = true,
+        ignore_cooldown = true,
+        max_per_save = 1,
+        reconcile = false,
+      })
+      ep = ladder.find_episode_at(bufnr, lnum, 0) or (eps and eps[1]) or nil
+    end
   end
   ui.open_card(ep)
 end
@@ -125,8 +371,17 @@ function M.toggle_quiet()
   local quiet = ladder.toggle_quiet()
   vim.notify("Coach quiet mode: " .. (quiet and "ON (muted for session)" or "OFF"), vim.log.levels.INFO)
   if quiet then
-    ui.clear_hints(vim.api.nvim_get_current_buf())
+    cancel_all_timers()
+    ui.clear_all_hints()
   end
+end
+
+function M._get_generation(bufnr)
+  return state.generations[bufnr] or 0
+end
+
+function M._cancel_all_timers()
+  cancel_all_timers()
 end
 
 function M.escape_hatch_explain(_opts)
@@ -299,6 +554,8 @@ local function register_commands()
     local arg = vim.trim(cmd.args or "")
     if arg == "" or arg == "session" then
       ladder.set_quiet("session")
+      cancel_all_timers()
+      ui.clear_all_hints()
       vim.notify("Coach quiet mode: ON (session)", vim.log.levels.INFO)
     elseif arg == "off" or arg == "0" then
       ladder.set_quiet(false)
@@ -306,6 +563,8 @@ local function register_commands()
     else
       local mins = tonumber(arg:match("^(%d+)m?$")) or 30
       ladder.set_quiet(mins * 60)
+      cancel_all_timers()
+      ui.clear_all_hints()
       vim.notify(string.format("Coach quiet mode: ON (%d min)", mins), vim.log.levels.INFO)
     end
   end, {
@@ -364,26 +623,21 @@ function M.setup(opts)
     group = group,
     pattern = "*.cs",
     callback = function(ev)
-      schedule_scan(ev.buf, true)
+      schedule_save_scan(ev.buf)
     end,
   })
 
-  vim.api.nvim_create_autocmd("DiagnosticChanged", {
-    group = group,
-    pattern = "*.cs",
-    callback = function(ev)
-      if ev.data and ev.data.namespace == ui.ns then
-        return
-      end
-      schedule_scan(ev.buf, false)
-    end,
-  })
+  -- Note: DiagnosticChanged trigger intentionally removed in v4 P07.
+  -- Neovim 0.10.4 sends data.diagnostics without top-level data.namespace, causing feedback loops.
+  -- No TextChanged/TextChangedI scans either.
 
   vim.api.nvim_create_autocmd("BufUnload", {
     group = group,
     callback = function(ev)
       cancel_timer(state.timers, ev.buf)
+      state.generations[ev.buf] = nil
       ladder.clear_buffer(ev.buf)
+      ui.clear_hints(ev.buf)
     end,
   })
 
