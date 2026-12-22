@@ -101,6 +101,11 @@ local SUITES = {
     module = "suites.retrieval",
     desc = "P16: pre-TF-IDF authorized section filtering (locked highest score never appears), Unicode preservation, no free reveal via mR/stale cache/reopen, explicit L3 single source via ladder, static fallback on missing manifest/books/zero matches/offline, single Coach window, P15 learning sanitization",
   },
+  {
+    name = "transport",
+    module = "suites.transport",
+    desc = "P17: fake SSE/JSON servers, forced local model across micro/flash/deep, split frames, cancellation, malformed responses, overlapping requests, token spinner, shared budget race across two processes, disconnected local model, plane mode isolation",
+  },
 }
 
 local function suite_index()
