@@ -5,48 +5,11 @@
 --   3. Treesitter c_sharp parser presence
 --   4. Roslyn C# LSP client attached?
 --   5. Background inference status (retired in P03)
---   6. Study Studio reachability (COACH_TUTOR_URL, bounded GET only)
---   7. Ledger size & queue lag (events.jsonl, unsynced bytes, inbox, pending diffs)
+--   6. Study Studio bridge — CACHED async probe, capabilities & snapshot status (ZERO blocking probes)
+--   7. Ledger size & cached queue lag (unsent, held uncertain, quarantined, migration status)
 --   8. Daily OpenRouter spend vs soft/hard budget
 
 local M = {}
-
-local PROBE_TIMEOUT_SEC = "2"
-local PROBE_WAIT_MS = 2500
-
-local function bounded_http_get(url)
-  if not (vim and vim.system) then
-    return nil, nil, "vim.system unavailable"
-  end
-  local marker = "\n__HEALTH_STATUS__:"
-  local ok_run, proc = pcall(vim.system, {
-    "curl",
-    "-sS",
-    "--max-time",
-    PROBE_TIMEOUT_SEC,
-    "--connect-timeout",
-    PROBE_TIMEOUT_SEC,
-    "-w",
-    marker .. "%{http_code}",
-    url,
-  }, { text = true })
-  if not ok_run or not proc then
-    return nil, nil, "curl spawn failed"
-  end
-  local res = proc:wait(PROBE_WAIT_MS)
-  if not res or res.code ~= 0 then
-    local err = (res and res.stderr and res.stderr ~= "") and vim.trim(res.stderr) or "unreachable"
-    return nil, nil, err
-  end
-  local out = res.stdout or ""
-  local idx = out:find(marker, 1, true)
-  if not idx then
-    return nil, out, "missing status marker"
-  end
-  local body = out:sub(1, idx - 1)
-  local code = tonumber(out:sub(idx + #marker))
-  return code, body, nil
-end
 
 function M.check()
   local health = vim.health
@@ -158,90 +121,122 @@ function M.check()
   -- 5. Background inference retired (P03)
   health.info("Background inference (Laya): retired (P03) — local deterministic coaching active")
 
-  -- 6. Study Studio bridge & reachability (COACH_TUTOR_URL, GET only)
+  -- 6. Study Studio bridge — cached async probe, capabilities & snapshot status (NO blocking probes)
   local ok_br, bridge = pcall(require, "coach.bridge")
   local br_status = ok_br and bridge.status() or nil
-  local tutor_url = (br_status and br_status.tutor_url)
-    or (vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850"):gsub("/+$", "")
-  local has_token = (vim.env.COACH_TUTOR_TOKEN and vim.env.COACH_TUTOR_TOKEN ~= "") and "set" or "unset"
+  local tutor_url = (br_status and br_status.tutor_url) or "http://127.0.0.1:8850"
+  local has_token = (br_status and br_status.has_token) and "set" or "unset"
 
   if offline_mode then
     health.info(
-      string.format("Study Studio bridge (%s): probe skipped (offline / no-download mode, COACH_TUTOR_TOKEN: %s)", tutor_url, has_token)
+      string.format(
+        "Study Studio bridge (%s): probe skipped (offline / no-download mode; cached status only, COACH_TUTOR_TOKEN: %s)",
+        tutor_url,
+        has_token
+      )
     )
-  else
-    local ctx_code, ctx_body, ctx_err = bounded_http_get(tutor_url .. "/api/ide/context")
-    if ctx_code == 200 and ctx_body then
-      local ok_j, ctx = pcall(vim.json.decode, ctx_body)
-      local active = ok_j and type(ctx) == "table" and ctx.curriculum and ctx.curriculum.active
-      local ch_desc = active
-          and string.format("Book %s Ch %s (%s)", tostring(active.book), tostring(active.chapter), tostring(active.title))
-        or "ready"
+  elseif br_status then
+    local probe = br_status.last_probe
+    if not probe then
+      health.info(
+        string.format(
+          "Study Studio bridge (%s): no cached async probe yet (run <leader>ms to probe; COACH_TUTOR_TOKEN: %s)",
+          tutor_url,
+          has_token
+        )
+      )
+    elseif probe.cert_error then
+      health.error(
+        string.format(
+          "Study Studio bridge (%s): TLS certificate verification failed (%s) — pending work preserved; access not opened",
+          tutor_url,
+          tostring(probe.error or "tls_certificate_error")
+        )
+      )
+    elseif probe.not_found then
+      health.warn(
+        string.format(
+          "Study Studio bridge (%s): HTTP 404 on /api/ide/context — v1 fallback active; pending work preserved (COACH_TUTOR_TOKEN: %s)",
+          tutor_url,
+          has_token
+        )
+      )
+    elseif probe.ok then
       health.ok(
         string.format(
-          "Study Studio bridge (%s): reachable (GET /api/ide/context HTTP 200, %s, COACH_TUTOR_TOKEN: %s)",
+          "Study Studio bridge (%s): last async probe HTTP %s at %s (COACH_TUTOR_TOKEN: %s)",
           tutor_url,
-          ch_desc,
+          tostring(probe.http_status or 200),
+          tostring(probe.ts or "unknown"),
           has_token
         )
       )
     else
-      local root_code, _, root_err = bounded_http_get(tutor_url .. "/")
-      if root_code and root_code >= 200 and root_code < 400 then
-        health.warn(
-          string.format(
-            "Study Studio (%s): reachable (GET / HTTP %d) but GET /api/ide/context returned %s (live service not restarted yet? COACH_TUTOR_TOKEN: %s)",
-            tutor_url,
-            root_code,
-            tostring(ctx_err or ("HTTP " .. tostring(ctx_code))),
-            has_token
-          )
+      health.warn(
+        string.format(
+          "Study Studio bridge (%s): last async probe failed (%s) — local spool remains active (COACH_TUTOR_TOKEN: %s)",
+          tutor_url,
+          tostring(probe.error or ("HTTP " .. tostring(probe.http_status))),
+          has_token
         )
-      else
-        health.warn(
-          string.format(
-            "Study Studio (%s): unreachable (%s, COACH_TUTOR_TOKEN: %s) — local spool remains active",
-            tutor_url,
-            tostring(root_err or ("HTTP " .. tostring(root_code))),
-            has_token
-          )
-        )
-      end
+      )
     end
   end
 
   if br_status then
+    local caps = (type(br_status.capabilities) == "table" and #br_status.capabilities > 0)
+        and table.concat(br_status.capabilities, ", ")
+      or "none (v1 fallback)"
     local snap_msg
-    if br_status.snapshot_age_sec == nil then
-      snap_msg = "missing (will fetch on next C# buffer or <leader>ms)"
+    if br_status.snapshot_status == "missing" or br_status.snapshot_age_sec == nil then
+      snap_msg = "missing (will negotiate on next sync)"
+    elseif br_status.snapshot_expired then
+      snap_msg = string.format(
+        "%ds old (expired, TTL %ds — capabilities ignored, v1 fallback)",
+        br_status.snapshot_age_sec,
+        br_status.snapshot_ttl_sec or 900
+      )
     else
       snap_msg = string.format(
-        "%ds old (%s, TTL %ds)",
+        "%ds old (fresh, TTL %ds)",
         br_status.snapshot_age_sec,
-        br_status.snapshot_fresh and "fresh" or "stale",
         br_status.snapshot_ttl_sec or 900
       )
     end
     health.info(
       string.format(
-        "Bridge sync: last_sync=%s | unsent events=%d (%d bytes) | unsent concepts=%d | unsent handoffs=%d | snapshot=%s",
+        "Bridge queue: state=%s | last_sync=%s | unsent events=%d (%d bytes) | concepts=%d | handoffs=%d | held=%d | quarantined=%d/%d/%d | auth_blocked=%s | partial_tail=%s",
+        tostring(br_status.sync_state or "unknown"),
         tostring(br_status.last_sync_ts or "never"),
         br_status.unsent_events or 0,
         br_status.unsynced_bytes or 0,
         br_status.unsent_concepts or 0,
         br_status.unsent_handoffs or 0,
-        snap_msg
+        br_status.held_uncertain or 0,
+        br_status.quarantined_events or 0,
+        br_status.quarantined_concepts or 0,
+        br_status.quarantined_handoffs or 0,
+        tostring(br_status.auth_blocked == true),
+        tostring(br_status.partial_tail == true)
+      )
+    )
+    health.info(
+      string.format(
+        "Bridge capabilities: %s | snapshot=%s | migrated_events=%d",
+        caps,
+        snap_msg,
+        br_status.migrated_events or 0
       )
     )
   else
     health.error("Failed to load coach.bridge: " .. tostring(bridge))
   end
 
-  -- 7. Ledger size & queue lag
+  -- 7. Ledger size & cached queue lag
   local ok_led, ledger = pcall(require, "coach.ledger")
   if ok_led then
     local summary = ledger.get_summary(true)
-    local lag = ledger.queue_lag()
+    local lag = ledger.get_cached_queue_status and ledger.get_cached_queue_status() or ledger.queue_lag()
     health.ok(
       string.format(
         "Ledger: %s (%d bytes, %d events total, %d nudges / 7d)",
@@ -253,13 +248,27 @@ function M.check()
     )
     health.info(
       string.format(
-        "Queue lag: %d unsynced bytes | %d concept_inbox entries | %d pending diff reviews (last sync: %s)",
-        lag.unsynced_bytes,
-        lag.concept_inbox_count,
-        lag.pending_diff_reviews,
+        "Cached queue lag: state=%s | %d unsynced bytes | %d unsent events | %d concept_inbox | %d pending diffs | %d held handoffs (last sync: %s)",
+        tostring(lag.sync_state or "unknown"),
+        lag.unsynced_bytes or 0,
+        lag.unsent_events or 0,
+        lag.concept_inbox_count or 0,
+        lag.pending_diff_reviews or 0,
+        lag.held_uncertain_handoffs or 0,
         tostring(lag.last_sync_ts or "never")
       )
     )
+    if type(lag.last_migration) == "table" then
+      health.info(
+        string.format(
+          "Legacy migration: preserved_ids=%d | legacy_events=%d | retired_rules=%d | ambiguous_rotations=%d",
+          lag.last_migration.preserved_ids or 0,
+          lag.last_migration.legacy_events or 0,
+          lag.last_migration.retired_rule_ids or 0,
+          lag.last_migration.ambiguous_rotation_files and #lag.last_migration.ambiguous_rotation_files or 0
+        )
+      )
+    end
   else
     health.error("Failed to load coach.ledger: " .. tostring(ledger))
   end

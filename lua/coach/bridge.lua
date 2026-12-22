@@ -46,6 +46,7 @@ local state = {
   rerun_concepts = false,
   rerun_handoffs = false,
   retry_timer = nil,
+  last_probe = nil,
 }
 
 local function join_path(...)
@@ -123,17 +124,108 @@ local function is_non_negative_int(v)
   return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge and v >= 0 and math.floor(v) == v
 end
 
-local function snapshot_has_capability(cap_name)
-  local snap = M.read_snapshot()
-  if not snap or type(snap.capabilities) ~= "table" then
+local function copy_list(tbl)
+  local out = {}
+  if type(tbl) == "table" then
+    for _, v in ipairs(tbl) do
+      if type(v) == "string" then
+        table.insert(out, v)
+      end
+    end
+  end
+  return out
+end
+
+local function is_cert_error(err)
+  if type(err) ~= "string" or err == "" then
     return false
   end
-  for _, c in ipairs(snap.capabilities) do
+  local low = err:lower()
+  if
+    low:find("ssl certificate", 1, true)
+    or low:find("certificate verify failed", 1, true)
+    or low:find("certificate problem", 1, true)
+    or low:find("certificate has expired", 1, true)
+    or low:find("bad certificate", 1, true)
+    or low:find("self signed certificate", 1, true)
+    or low:find("self-signed certificate", 1, true)
+    or low:find("unable to get local issuer", 1, true)
+    or low:find("tls", 1, true)
+    or low:find("x509", 1, true)
+    or low:find("ssl_error", 1, true)
+    or low:find("sec_e_untrusted_root", 1, true)
+    or low:find("peer certificate", 1, true)
+    or low:find("problem with the ssl", 1, true)
+    or low:find("curl: (60)", 1, true)
+    or low:find("curl: (51)", 1, true)
+    or low:find("curl: (58)", 1, true)
+    or low:find("curl: (77)", 1, true)
+    or low:find("curl: (83)", 1, true)
+    or low:find("curl: (35)", 1, true)
+  then
+    return true
+  end
+  return false
+end
+
+--- Return validated capabilities ONLY from a fresh (non-expired) snapshot.
+--- An expired or missing snapshot returns {} (conservative v1 fallback).
+function M.get_capabilities()
+  local snap, _, fresh = M.read_snapshot()
+  if not fresh or not snap or type(snap.capabilities) ~= "table" then
+    return {}
+  end
+  return copy_list(snap.capabilities)
+end
+
+local function snapshot_has_capability(cap_name)
+  local caps = M.get_capabilities()
+  for _, c in ipairs(caps) do
     if c == cap_name then
       return true
     end
   end
   return false
+end
+
+local function redact_transport_error(err)
+  local s = tostring(err or "unreachable")
+  local tok = get_bearer_token()
+  if tok and tok ~= "" then
+    s = s:gsub(vim.pesc(tok), "[REDACTED]")
+  end
+  local okey = policy.get_setting("OPENROUTER_API_KEY")
+  if okey and okey ~= "" then
+    s = s:gsub(vim.pesc(okey), "[REDACTED]")
+  end
+  return s
+end
+
+local function sanitize_probe(info)
+  if type(info) ~= "table" then
+    return nil
+  end
+  local err_str = nil
+  if type(info.error) == "string" and info.error ~= "" then
+    err_str = redact_transport_error(info.error):sub(1, 128)
+  end
+  return {
+    ts = type(info.ts) == "string" and info.ts or os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    ts_epoch = tonumber(info.ts_epoch) or os.time(),
+    ok = info.ok == true,
+    http_status = (type(info.http_status) == "number") and info.http_status or nil,
+    cert_error = info.cert_error == true,
+    not_found = info.not_found == true,
+    blocked = info.blocked == true,
+    error = err_str,
+    capabilities = copy_list(info.capabilities),
+    snapshot_status = type(info.snapshot_status) == "string" and info.snapshot_status or "missing",
+  }
+end
+
+local function record_probe(info)
+  state.last_probe = sanitize_probe(info)
+  return state.last_probe
 end
 
 -- ==================== PUBLIC CONFIG & PATHS ====================
@@ -162,6 +254,10 @@ function M.get_data_dir()
 end
 
 function M.set_data_dir(dir)
+  if state.data_dir_override ~= dir then
+    state.last_probe = nil
+    state.events_since_flush = 0
+  end
   state.data_dir_override = dir
 end
 
@@ -253,19 +349,6 @@ local function cleanup_temp_file(path)
   if path and path ~= "" then
     pcall(os.remove, path)
   end
-end
-
-local function redact_transport_error(err)
-  local s = tostring(err or "unreachable")
-  local tok = get_bearer_token()
-  if tok and tok ~= "" then
-    s = s:gsub(vim.pesc(tok), "[REDACTED]")
-  end
-  local okey = policy.get_setting("OPENROUTER_API_KEY")
-  if okey and okey ~= "" then
-    s = s:gsub(vim.pesc(okey), "[REDACTED]")
-  end
-  return s
 end
 
 local function http_request(method, url, opts, on_done)
@@ -391,11 +474,19 @@ local function default_sync_state()
     held_uncertain = 0,
     auth_blocked = false,
     disk_error = false,
+    cert_error = false,
+    not_found = false,
     sync_state = "synced",
     last_sync_ts = nil,
     last_sync_epoch = 0,
     last_error = nil,
     consecutive_failures = 0,
+    capabilities = {},
+    snapshot_status = "missing",
+    snapshot_fresh = false,
+    snapshot_expired = false,
+    last_probe = nil,
+    migrated_events = 0,
   }
 end
 
@@ -416,11 +507,21 @@ function M.read_sync_state()
       st.held_uncertain = math.max(0, tonumber(data.held_uncertain) or 0)
       st.auth_blocked = data.auth_blocked == true
       st.disk_error = data.disk_error == true
+      st.cert_error = data.cert_error == true
+      st.not_found = data.not_found == true
       st.sync_state = type(data.sync_state) == "string" and data.sync_state or st.sync_state
       st.last_sync_ts = type(data.last_sync_ts) == "string" and data.last_sync_ts or nil
       st.last_sync_epoch = tonumber(data.last_sync_epoch) or 0
       st.last_error = type(data.last_error) == "string" and data.last_error or nil
       st.consecutive_failures = math.max(0, tonumber(data.consecutive_failures) or 0)
+      st.capabilities = copy_list(data.capabilities)
+      st.snapshot_status = type(data.snapshot_status) == "string" and data.snapshot_status or st.snapshot_status
+      st.snapshot_fresh = data.snapshot_fresh == true
+      st.snapshot_expired = data.snapshot_expired == true
+      if type(data.last_probe) == "table" then
+        st.last_probe = sanitize_probe(data.last_probe)
+      end
+      st.migrated_events = math.max(0, tonumber(data.migrated_events) or 0)
     end
   end
   return st
@@ -457,6 +558,13 @@ local function refresh_sync_state_mirror()
   local ev = spool.status(dir, "events")
   local co = spool.status(dir, "concepts")
   local ho = spool.status(dir, "handoffs")
+  local snap, _, snap_fresh = M.read_snapshot()
+  local snap_expired = (snap ~= nil and not snap_fresh)
+  local snap_status = snap_fresh and "fresh" or (snap_expired and "expired" or "missing")
+  local caps = snap_fresh and copy_list(snap and snap.capabilities) or {}
+  local probe = state.last_probe
+  local mig = ledger.get_last_migration and ledger.get_last_migration() or nil
+
   local latest_ts = ev.last_sync_ts or co.last_sync_ts or ho.last_sync_ts
   local latest_ep = math.max(ev.last_sync_epoch or 0, co.last_sync_epoch or 0, ho.last_sync_epoch or 0)
   local any_disk_err = ev.disk_error or co.disk_error or ho.disk_error
@@ -482,11 +590,19 @@ local function refresh_sync_state_mirror()
     held_uncertain = ho.held_uncertain or 0,
     auth_blocked = any_auth,
     disk_error = any_disk_err,
+    cert_error = probe and probe.cert_error == true or false,
+    not_found = probe and probe.not_found == true or false,
     sync_state = overall,
     last_sync_ts = latest_ts,
     last_sync_epoch = latest_ep,
-    last_error = ev.last_error or co.last_error or ho.last_error,
+    last_error = (probe and not probe.ok and probe.error) or ev.last_error or co.last_error or ho.last_error,
     consecutive_failures = math.max(ev.consecutive_failures or 0, co.consecutive_failures or 0, ho.consecutive_failures or 0),
+    capabilities = caps,
+    snapshot_status = snap_status,
+    snapshot_fresh = snap_fresh == true,
+    snapshot_expired = snap_expired,
+    last_probe = probe,
+    migrated_events = mig and mig.migrated_events or 0,
   }
   pcall(M.write_sync_state, st)
   return st
@@ -581,6 +697,8 @@ end
 
 --- Async GET /api/ide/context with 15-minute TTL cache in stdpath("data")/coach/tutor-snapshot.json.
 --- Policy-gated before any network request; strips free text & coach_mode_hint on receipt.
+--- An expired snapshot, HTTP 404, or TLS certificate error NEVER opens access, advertises
+--- stale capabilities, or discards pending work.
 function M.fetch_context(opts, cb)
   if type(opts) == "function" then
     cb = opts
@@ -590,8 +708,16 @@ function M.fetch_context(opts, cb)
   cb = cb or function() end
 
   local cached, _, fresh = M.read_snapshot()
+  local expired = (cached ~= nil and not fresh)
   if cached and fresh and not opts.force then
-    cb(cached, nil, true)
+    cb(cached, nil, true, {
+      status = 200,
+      from_cache = true,
+      cert_error = false,
+      not_found = false,
+      snapshot_status = "fresh",
+      capabilities = copy_list(cached.capabilities),
+    })
     return
   end
 
@@ -605,7 +731,21 @@ function M.fetch_context(opts, cb)
     project_root = opts.project_root,
   })
   if not auth.allowed then
-    cb(cached, "bridge_blocked:" .. tostring(auth.reason), cached ~= nil)
+    record_probe({
+      ok = false,
+      blocked = true,
+      error = "bridge_blocked:" .. tostring(auth.reason),
+      capabilities = {},
+      snapshot_status = expired and "expired" or "missing",
+    })
+    refresh_sync_state_mirror()
+    cb(nil, "bridge_blocked:" .. tostring(auth.reason), false, {
+      blocked = true,
+      cert_error = false,
+      not_found = false,
+      snapshot_status = expired and "expired" or "missing",
+      capabilities = {},
+    })
     return
   end
 
@@ -614,20 +754,156 @@ function M.fetch_context(opts, cb)
     timeout = opts.timeout_ms or M.config.timeout_ms,
   }, function(status, body, err)
     if err or status ~= 200 then
-      cb(cached, err or ("HTTP " .. tostring(status)), cached ~= nil)
+      local cert_err = is_cert_error(err)
+      local not_found = (not err and status == 404)
+      local msg = cert_err and "tls_certificate_error" or (err or ("HTTP " .. tostring(status)))
+      record_probe({
+        ok = false,
+        http_status = (not err) and status or nil,
+        cert_error = cert_err,
+        not_found = not_found,
+        error = msg,
+        capabilities = {},
+        snapshot_status = expired and "expired" or "missing",
+      })
+      refresh_sync_state_mirror()
+      cb(nil, msg, false, {
+        status = (not err) and status or nil,
+        cert_error = cert_err,
+        not_found = not_found,
+        blocked = false,
+        snapshot_status = expired and "expired" or "missing",
+        capabilities = {},
+      })
       return
     end
     local ok_dec, data = json_decode(body)
     if not ok_dec or type(data) ~= "table" or data.schema_version == nil then
-      cb(cached, "invalid /api/ide/context payload", cached ~= nil)
+      record_probe({
+        ok = false,
+        http_status = 200,
+        error = "invalid /api/ide/context payload",
+        capabilities = {},
+        snapshot_status = "invalid",
+      })
+      refresh_sync_state_mirror()
+      cb(nil, "invalid /api/ide/context payload", false, {
+        status = 200,
+        cert_error = false,
+        not_found = false,
+        snapshot_status = "invalid",
+        capabilities = {},
+      })
       return
     end
     local ok_w, clean = write_snapshot(data)
-    if not ok_w then
-      cb(cached, "invalid /api/ide/context payload", cached ~= nil)
+    if not ok_w or not clean then
+      record_probe({
+        ok = false,
+        http_status = 200,
+        error = "invalid /api/ide/context payload",
+        capabilities = {},
+        snapshot_status = "invalid",
+      })
+      refresh_sync_state_mirror()
+      cb(nil, "invalid /api/ide/context payload", false, {
+        status = 200,
+        cert_error = false,
+        not_found = false,
+        snapshot_status = "invalid",
+        capabilities = {},
+      })
       return
     end
-    cb(clean, nil, false)
+    local caps = copy_list(clean.capabilities)
+    record_probe({
+      ok = true,
+      http_status = 200,
+      cert_error = false,
+      not_found = false,
+      error = nil,
+      capabilities = caps,
+      snapshot_status = "fresh",
+    })
+    refresh_sync_state_mirror()
+    cb(clean, nil, false, {
+      status = 200,
+      cert_error = false,
+      not_found = false,
+      snapshot_status = "fresh",
+      capabilities = caps,
+    })
+  end)
+end
+
+--- Negotiate server capabilities via fresh snapshot or GET /api/ide/context.
+--- Always falls back to empty capabilities ({}, v1 only) on missing, expired, 404, or error.
+function M.negotiate_capabilities(opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  opts = opts or {}
+  cb = cb or function() end
+
+  local snap, _, fresh = M.read_snapshot()
+  if snap and fresh and not opts.force then
+    cb({
+      ok = true,
+      fresh = true,
+      fallback_v1 = false,
+      cert_error = false,
+      not_found = false,
+      blocked = false,
+      capabilities = copy_list(snap.capabilities),
+      snapshot_status = "fresh",
+    })
+    return
+  end
+
+  if opts.skip_fetch then
+    local expired = (snap ~= nil and not fresh)
+    cb({
+      ok = false,
+      fresh = false,
+      fallback_v1 = true,
+      cert_error = false,
+      not_found = false,
+      blocked = false,
+      capabilities = {},
+      snapshot_status = expired and "expired" or "missing",
+    })
+    return
+  end
+
+  M.fetch_context(opts, function(clean, err, _, meta)
+    meta = meta or {}
+    if clean and not err then
+      cb({
+        ok = true,
+        fresh = true,
+        fallback_v1 = false,
+        cert_error = false,
+        not_found = false,
+        blocked = false,
+        status = meta.status or 200,
+        capabilities = copy_list(clean.capabilities),
+        snapshot_status = "fresh",
+      })
+    else
+      cb({
+        ok = false,
+        fresh = false,
+        fallback_v1 = (not meta.cert_error and not meta.blocked),
+        cert_error = meta.cert_error == true,
+        not_found = meta.not_found == true,
+        blocked = meta.blocked == true,
+        status = meta.status,
+        error = err,
+        capabilities = {},
+        snapshot_status = meta.snapshot_status or "missing",
+      })
+    end
   end)
 end
 
@@ -792,8 +1068,47 @@ local function flush_batch_stream(spec, opts, cb)
       return
     end
 
+    -- Export-time redaction & capability-based v1 projection for events.
+    local outbound_items = batch.items
+    if spec.stream == "events" then
+      local caps = M.get_capabilities()
+      outbound_items = {}
+      for _, raw_item in ipairs(batch.items) do
+        local ok_proj, proj_err, projected = ledger.project_for_export(raw_item, caps)
+        if ok_proj and projected then
+          table.insert(outbound_items, projected)
+        else
+          local ok_raw, raw_line = json_encode(raw_item or {})
+          quarantine_raw_line(spec.quarantine_name, ok_raw and raw_line or tostring(raw_item), proj_err or "export_redacted")
+          total_quarantined = total_quarantined + 1
+        end
+      end
+      if #outbound_items == 0 then
+        local ok_ack, ack_err = spool.ack_claim(dir, claim, batch, 0)
+        if not ok_ack then
+          local st = spool.status(dir, spec.stream)
+          finish({
+            ok = false,
+            queued = true,
+            disk_error = true,
+            sync_state = "unknown",
+            sent = total_sent,
+            accepted = total_accepted,
+            duplicates = total_duplicates,
+            quarantined = total_quarantined,
+            batches = total_batches,
+            unsent = st.pending_count or 0,
+            error = ack_err,
+          }, ack_err)
+          return
+        end
+        drain_next()
+        return
+      end
+    end
+
     local payload_tbl = { client_id = client_id() }
-    payload_tbl[spec.body_key] = batch.items
+    payload_tbl[spec.body_key] = outbound_items
     local ok_enc, body = json_encode(payload_tbl)
     if not ok_enc then
       spool.release_claim(dir, claim, { last_error = "json_encode_error" })
@@ -813,7 +1128,7 @@ local function flush_batch_stream(spec, opts, cb)
       return
     end
 
-    local sent_count = #batch.items
+    local sent_count = #outbound_items
     http_request("POST", auth.url, {
       headers = auth.headers,
       body = body,
@@ -846,9 +1161,21 @@ local function flush_batch_stream(spec, opts, cb)
         return
       end
 
-      -- Network error / timeout / non-200 HTTP status
+      -- Network error / TLS cert error / timeout / non-200 HTTP status
       if err or status ~= 200 then
-        local fail_err = err or ("HTTP " .. tostring(status))
+        local cert_err = is_cert_error(err)
+        local not_found = (not err and status == 404)
+        local fail_err = cert_err and "tls_certificate_error" or (err or ("HTTP " .. tostring(status)))
+        if cert_err then
+          record_probe({
+            ok = false,
+            cert_error = true,
+            not_found = false,
+            error = fail_err,
+            capabilities = {},
+            snapshot_status = "missing",
+          })
+        end
         spool.release_claim(dir, claim, {
           last_error = fail_err,
           increment_failure = true,
@@ -859,6 +1186,8 @@ local function flush_batch_stream(spec, opts, cb)
         finish({
           ok = false,
           queued = true,
+          cert_error = cert_err,
+          not_found = not_found,
           timeout = type(fail_err) == "string" and fail_err:lower():find("time", 1, true) ~= nil,
           status = status,
           sent = total_sent,
@@ -1077,13 +1406,14 @@ function M.post_diff_handoff(entry, opts, cb)
       return
     end
 
+    local cert_err = is_cert_error(err)
     local is_uncertain = (kind == "uncertain")
     local server_idempotent = snapshot_has_capability("handoff_idempotent_v1")
     local held = false
     local queued = false
 
     if opts.queue_on_fail ~= false then
-      if is_uncertain and not server_idempotent then
+      if is_uncertain and not server_idempotent and not cert_err then
         local ok_hold = spool.hold_uncertain(M.get_data_dir(), "handoffs", payload, val)
         held = ok_hold == true
       else
@@ -1102,12 +1432,13 @@ function M.post_diff_handoff(entry, opts, cb)
       queued = queued,
       held_uncertain = held,
       uncertain = is_uncertain,
+      cert_error = cert_err,
       auth_blocked = (kind == "auth_blocked"),
       status = status,
       handoff_id = nil,
       event_id = payload.event_id,
-      error = val,
-    }, val)
+      error = cert_err and "tls_certificate_error" or val,
+    }, cert_err and "tls_certificate_error" or val)
   end)
 end
 
@@ -1330,6 +1661,37 @@ function M.flush_handoffs(opts, cb)
         return
       end
 
+      -- TLS certificate failure: never hold as delivered or drop; keep pending for safe retry.
+      if is_cert_error(err) then
+        record_probe({
+          ok = false,
+          cert_error = true,
+          error = "tls_certificate_error",
+          capabilities = {},
+          snapshot_status = "missing",
+        })
+        spool.release_claim(dir, claim, {
+          last_error = "tls_certificate_error",
+          increment_failure = true,
+          backoff_base_sec = M.config.backoff_base_sec,
+          backoff_max_sec = M.config.backoff_max_sec,
+        })
+        local st = spool.status(dir, "handoffs")
+        finish({
+          ok = false,
+          queued = true,
+          cert_error = true,
+          sent = sent,
+          held_uncertain = st.held_uncertain or 0,
+          handoff_ids = handoff_ids,
+          quarantined = quarantined,
+          unsent = st.pending_count or 0,
+          sync_state = st.sync_state,
+          error = "tls_certificate_error",
+        }, "tls_certificate_error")
+        return
+      end
+
       -- Uncertain delivery on non-idempotent v1 server: hold locally for reconciliation
       -- and DO NOT automatically retry!
       if kind == "uncertain" and not server_idempotent then
@@ -1412,6 +1774,9 @@ end
 
 -- ==================== ORCHESTRATION, RETRY TIMER & TRIGGERS ====================
 
+--- Negotiate server capabilities FIRST, then drain events, concepts, and handoffs.
+---   * Bad TLS certificate or policy block aborts drain safely without discarding pending work.
+---   * HTTP 404 or non-cert context failure falls back conservatively to v1-only fields.
 function M.sync_all(opts, cb)
   if type(opts) == "function" then
     cb = opts
@@ -1425,61 +1790,141 @@ function M.sync_all(opts, cb)
     concepts = nil,
     handoffs = nil,
     context_ok = false,
+    capabilities = {},
+    fallback_v1 = false,
+    cert_error = false,
+    not_found = false,
+    blocked = false,
+    ok = false,
   }
 
-  M.flush_events(opts, function(ev_res)
-    results.events = ev_res
-    M.flush_concepts(opts, function(c_res)
-      results.concepts = c_res
-      M.flush_handoffs(opts, function(h_res)
-        results.handoffs = h_res
-        M.fetch_context({
-          force = opts.force_context,
-          timeout_ms = opts.timeout_ms,
-          origin = opts.origin,
-          bufnr = opts.bufnr,
-          path = opts.path,
-          project_root = opts.project_root,
-        }, function(snap, ctx_err)
-          results.context_ok = snap ~= nil and ctx_err == nil
-          results.ok = (ev_res and ev_res.ok) and (c_res and c_res.ok) and (h_res and h_res.ok) and results.context_ok
+  local function finish_notify()
+    refresh_sync_state_mirror()
+    if opts.notify then
+      local st = M.status()
+      if results.ok then
+        vim.notify(
+          string.format(
+            "Coach sync: OK — events +%d (%d dup), concepts +%d, handoffs +%d | unsent: %d",
+            (results.events and results.events.accepted) or 0,
+            (results.events and results.events.duplicates) or 0,
+            (results.concepts and results.concepts.accepted) or 0,
+            (results.handoffs and results.handoffs.sent) or 0,
+            st.unsent_events
+          ),
+          vim.log.levels.INFO,
+          { title = "Coach Bridge" }
+        )
+      else
+        vim.notify(
+          string.format(
+            "Coach sync: %s (%s) — unsent: %d event(s), %d concept(s), held: %d.",
+            st.sync_state or "offline",
+            M.get_url(),
+            st.unsent_events,
+            st.unsent_concepts,
+            st.held_uncertain or 0
+          ),
+          vim.log.levels.INFO,
+          { title = "Coach Bridge" }
+        )
+      end
+    end
+    cb(results)
+  end
 
-          if opts.notify then
-            local st = M.status()
-            if results.ok then
-              vim.notify(
-                string.format(
-                  "Coach sync: OK — events +%d (%d dup), concepts +%d, handoffs +%d | unsent: %d",
-                  (ev_res and ev_res.accepted) or 0,
-                  (ev_res and ev_res.duplicates) or 0,
-                  (c_res and c_res.accepted) or 0,
-                  (h_res and h_res.sent) or 0,
-                  st.unsent_events
-                ),
-                vim.log.levels.INFO,
-                { title = "Coach Bridge" }
-              )
-            else
-              vim.notify(
-                string.format(
-                  "Coach sync: %s (%s) — unsent: %d event(s), %d concept(s), held: %d.",
-                  st.sync_state or "offline",
-                  M.get_url(),
-                  st.unsent_events,
-                  st.unsent_concepts,
-                  st.held_uncertain or 0
-                ),
-                vim.log.levels.INFO,
-                { title = "Coach Bridge" }
-              )
-            end
-          end
+  M.negotiate_capabilities({
+    force = opts.force_context,
+    timeout_ms = opts.timeout_ms,
+    origin = opts.origin,
+    bufnr = opts.bufnr,
+    path = opts.path,
+    project_root = opts.project_root,
+  }, function(neg)
+    results.context_ok = neg.ok == true
+    results.capabilities = copy_list(neg.capabilities)
+    results.fallback_v1 = neg.fallback_v1 == true
+    results.cert_error = neg.cert_error == true
+    results.not_found = neg.not_found == true
+    results.blocked = neg.blocked == true
 
-          cb(results)
+    -- Never send telemetry over an untrusted TLS endpoint or denied policy origin.
+    if neg.cert_error or neg.blocked then
+      results.ok = false
+      results.error = neg.error or (neg.cert_error and "tls_certificate_error" or "bridge_blocked")
+      finish_notify()
+      return
+    end
+
+    M.flush_events(opts, function(ev_res)
+      results.events = ev_res
+      M.flush_concepts(opts, function(c_res)
+        results.concepts = c_res
+        -- Only attempt handoff delivery when context negotiation succeeded or returned HTTP 404
+        -- (reachable old v1 server). When offline/unreachable, keep handoffs safely queued in
+        -- ready/ rather than prematurely stranding them in held/.
+        if not neg.ok and not neg.not_found then
+          local h_st = spool.status(M.get_data_dir(), "handoffs")
+          results.handoffs = {
+            ok = false,
+            skipped = "context_unreachable",
+            queued = (h_st.pending_count or 0) > 0,
+            sent = 0,
+            held_uncertain = h_st.held_uncertain or 0,
+            unsent = h_st.pending_count or 0,
+            sync_state = h_st.sync_state,
+            error = neg.error or "context_unreachable",
+          }
+          results.cert_error = (ev_res and ev_res.cert_error == true)
+            or (c_res and c_res.cert_error == true)
+          results.ok = false
+          finish_notify()
+          return
+        end
+        M.flush_handoffs(opts, function(h_res)
+          results.handoffs = h_res
+          results.cert_error = (ev_res and ev_res.cert_error == true)
+            or (c_res and c_res.cert_error == true)
+            or (h_res and h_res.cert_error == true)
+          results.ok = (ev_res and ev_res.ok)
+            and (c_res and c_res.ok)
+            and (h_res and h_res.ok)
+            and results.context_ok
+          finish_notify()
         end)
       end)
     end)
   end)
+end
+
+--- Called on reconnect or startup of an eligible session: clears transient backoff
+--- (NEVER clears HTTP 401/403 auth_blocked unless opts.manual == true or settings changed),
+--- negotiates capabilities first, and drains pending events, concepts, and handoffs.
+function M.on_reconnect(opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  opts = opts or {}
+  cb = cb or function() end
+
+  local dir = M.get_data_dir()
+  for _, stream in ipairs({ "events", "concepts", "handoffs" }) do
+    local cur = spool.read_cursor(dir, stream)
+    if (cur.backoff_until_epoch or 0) > 0 and not cur.auth_blocked then
+      cur.backoff_until_epoch = 0
+      spool.write_cursor(dir, stream, cur)
+    end
+  end
+
+  local sync_opts = {}
+  for k, v in pairs(opts) do
+    sync_opts[k] = v
+  end
+  if sync_opts.force_context == nil then
+    sync_opts.force_context = true
+  end
+  M.sync_all(sync_opts, cb)
 end
 
 --- Called by coach.ledger on every recorded event; silently flushes every N events (default 25).
@@ -1525,11 +1970,38 @@ function M.start_retry_timer(interval_ms, opts)
     ms,
     vim.schedule_wrap(function()
       local st = M.status()
+      local has_pending = st.unsent_events > 0
+        or st.ready_segments > 0
+        or st.unsent_concepts > 0
+        or st.unsent_handoffs > 0
+      if not has_pending then
+        return
+      end
+      if not st.snapshot_fresh then
+        M.negotiate_capabilities({ origin = opts.origin }, function(neg)
+          if neg.cert_error or neg.blocked then
+            return
+          end
+          if st.unsent_events > 0 or st.ready_segments > 0 then
+            pcall(M.flush_events, { notify = false, origin = opts.origin })
+          end
+          if st.unsent_concepts > 0 then
+            pcall(M.flush_concepts, { notify = false, origin = opts.origin })
+          end
+          if st.unsent_handoffs > 0 then
+            pcall(M.flush_handoffs, { notify = false, origin = opts.origin })
+          end
+        end)
+        return
+      end
       if st.unsent_events > 0 or st.ready_segments > 0 then
         pcall(M.flush_events, { notify = false, origin = opts.origin })
       end
       if st.unsent_concepts > 0 then
         pcall(M.flush_concepts, { notify = false, origin = opts.origin })
+      end
+      if st.unsent_handoffs > 0 then
+        pcall(M.flush_handoffs, { notify = false, origin = opts.origin })
       end
     end)
   )
@@ -1560,7 +2032,16 @@ function M.status()
   local ev = spool.status(dir, "events")
   local co = spool.status(dir, "concepts")
   local ho = spool.status(dir, "handoffs")
-  local _, snap_age, snap_fresh = M.read_snapshot()
+  local snap, snap_age, snap_fresh = M.read_snapshot()
+  local snap_expired = (snap ~= nil and not snap_fresh)
+  local snap_status = snap_fresh and "fresh" or (snap_expired and "expired" or "missing")
+  local caps = snap_fresh and copy_list(snap and snap.capabilities) or {}
+  local probe = state.last_probe
+  if not probe then
+    local persisted = M.read_sync_state()
+    probe = persisted.last_probe
+  end
+  local mig = ledger.get_last_migration and ledger.get_last_migration() or nil
 
   local any_disk_err = ev.disk_error or co.disk_error or ho.disk_error
   local any_auth = ev.auth_blocked or co.auth_blocked or ho.auth_blocked
@@ -1581,6 +2062,8 @@ function M.status()
     sync_state = overall,
     disk_error = any_disk_err,
     auth_blocked = any_auth,
+    cert_error = probe and probe.cert_error == true or false,
+    not_found = probe and probe.not_found == true or false,
     backoff_until_epoch = math.max(ev.backoff_until_epoch or 0, co.backoff_until_epoch or 0, ho.backoff_until_epoch or 0),
     last_sync_ts = ev.last_sync_ts or co.last_sync_ts or ho.last_sync_ts,
     last_sync_epoch = math.max(ev.last_sync_epoch or 0, co.last_sync_epoch or 0, ho.last_sync_epoch or 0),
@@ -1596,10 +2079,16 @@ function M.status()
     quarantined_concepts = co.quarantined_count or 0,
     quarantined_handoffs = ho.quarantined_count or 0,
     consecutive_failures = math.max(ev.consecutive_failures or 0, co.consecutive_failures or 0, ho.consecutive_failures or 0),
-    last_error = ev.last_error or co.last_error or ho.last_error,
+    last_error = (probe and not probe.ok and probe.error) or ev.last_error or co.last_error or ho.last_error,
+    capabilities = caps,
+    last_probe = probe,
+    legacy_migration = mig,
+    migrated_events = mig and mig.migrated_events or 0,
     snapshot_path = M.get_snapshot_path(),
+    snapshot_status = snap_status,
     snapshot_age_sec = snap_age,
     snapshot_fresh = snap_fresh,
+    snapshot_expired = snap_expired,
     snapshot_ttl_sec = M.config.snapshot_ttl_sec,
   }
 end

@@ -91,6 +91,11 @@ local SUITES = {
     module = "suites.replay",
     desc = "P12: crash-safe spool, single durable write path, two writers, 205 events, offline rotation, partial tail, invalid middle row, restart after server commit, short ack, 401, timeout, held uncertain handoffs, v1 receipts, disk failure & unknown sync state, no exit wait",
   },
+  {
+    name = "bridge",
+    module = "suites.bridge",
+    desc = "P14: capability negotiation (v1 vs extended), export redaction, two-installation disconnected replay, strict v1 fields, expired snapshot/404/bad cert safety, reconnect retry, legacy ID migration, cached health status with zero blocking probes",
+  },
 }
 
 local function suite_index()

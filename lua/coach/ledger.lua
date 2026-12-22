@@ -45,10 +45,43 @@ local TERMINAL_STATES = {
   unknown = true,
 }
 
+local V1_EXPORT_FIELDS = {
+  schema_version = true,
+  event_id = true,
+  ts = true,
+  project_hash = true,
+  mode = true,
+  event_type = true,
+  rule_id = true,
+  level = true,
+  max_level_viewed = true,
+  outcome = true,
+}
+
+local V1_ALLOWED_OUTCOMES = {
+  open = true,
+  resolved_guided = true,
+  needed_answer = true,
+  dismissed_fp = true,
+  dismissed_known = true,
+  dismissed = true,
+  pending_handoff = true,
+  flagged = true,
+  clean = true,
+}
+
+local RETIRED_RULE_FALLBACK = {
+  IDE0063 = { topic_id = "gc-non-determinism", unit_id = "w04" },
+  RCS1229 = { topic_id = "async-void", unit_id = "w05" },
+  RCS1075 = { topic_id = "exception-handling", unit_id = "w04" },
+}
+
 local state = {
   path_override = nil,
   seq = 0,
   summary_cache = nil,
+  cached_queue_status = nil,
+  last_migration = nil,
   last_write_state = "ok",
   last_write_error = nil,
 }
@@ -78,6 +111,8 @@ end
 function M.set_path(path)
   state.path_override = path
   state.summary_cache = nil
+  state.cached_queue_status = nil
+  state.last_migration = nil
   state.last_write_state = "ok"
   state.last_write_error = nil
 end
@@ -169,9 +204,99 @@ function M.build_record(fields)
   return policy.sanitize_new_event(fields, defaults)
 end
 
---- Project an event record for Studio export according to advertised capabilities.
+local function has_capability(capabilities, cap_name)
+  if type(capabilities) ~= "table" then
+    return false
+  end
+  for _, c in ipairs(capabilities) do
+    if c == cap_name then
+      return true
+    end
+  end
+  return false
+end
+
+--- Resolve historical/retired rule metadata (topic_id, unit_id) without aliasing rule_id.
+function M.resolve_legacy_topic_unit(rule_id)
+  if type(rule_id) ~= "string" or rule_id == "" then
+    return nil, nil
+  end
+  local ok_r, rules = pcall(require, "coach.rules")
+  if ok_r and type(rules) == "table" then
+    if type(rules.HISTORICAL_RULES) == "table" and type(rules.HISTORICAL_RULES[rule_id]) == "table" then
+      local hr = rules.HISTORICAL_RULES[rule_id]
+      return hr.topic_id, hr.unit_id
+    end
+    if type(rules.get_topic_id) == "function" then
+      local tid = rules.get_topic_id(rule_id)
+      local uid = type(rules.get_unit_id) == "function" and rules.get_unit_id(rule_id) or nil
+      if tid then
+        return tid, uid
+      end
+    end
+  end
+  local fb = RETIRED_RULE_FALLBACK[rule_id]
+  if fb then
+    return fb.topic_id, fb.unit_id
+  end
+  return nil, nil
+end
+
+--- Project and redact an event record for Studio export according to negotiated capabilities.
+---   * Never emits new `resolved_self` or legacy `hint_escalated` event types.
+---   * Preserves original opaque `event_id` verbatim.
+---   * When `practice_v1` is NOT negotiated (old v1 server fallback or missing/expired snapshot),
+---     emits ONLY the 10 v1 contract fields and maps practice outcomes conservatively.
 function M.project_for_export(rec, capabilities)
-  return policy.project_event_v1(rec, capabilities)
+  local ok, err, clean = policy.project_event_v1(rec, capabilities)
+  if not ok or not clean then
+    return false, err or "invalid_event_record", nil
+  end
+
+  local pr = (type(rec) == "table" and type(rec.practice) == "table") and rec.practice or nil
+  local has_practice_v1 = has_capability(capabilities, "practice_v1")
+
+  -- Legacy event_type / outcome export hygiene (never emit resolved_self outward).
+  if clean.event_type == "resolved_self" then
+    clean.event_type = "episode_resolved"
+    if clean.outcome == nil or clean.outcome == "resolved_self" then
+      clean.outcome = "open"
+    end
+  elseif clean.event_type == "hint_escalated" then
+    clean.event_type = "hint_shown"
+  end
+  if clean.outcome == "resolved_self" then
+    clean.outcome = "open"
+  end
+
+  if has_practice_v1 then
+    return true, nil, clean
+  end
+
+  -- Conservative v1 outcome projection for older servers (Strategy §6).
+  local outcome = clean.outcome
+  if pr then
+    if pr.answer_disclosed == true and (clean.event_type == "episode_resolved" or clean.event_type == "answer_viewed") then
+      outcome = "needed_answer"
+    elseif pr.terminal_state == "cleared" and pr.assistance == "assisted" and clean.event_type == "episode_resolved" then
+      outcome = "resolved_guided"
+    end
+  end
+  if outcome ~= nil and not V1_ALLOWED_OUTCOMES[outcome] then
+    outcome = "open"
+  end
+
+  local v1 = {}
+  for k, _ in pairs(V1_EXPORT_FIELDS) do
+    if k == "outcome" then
+      if outcome ~= nil then
+        v1.outcome = outcome
+      end
+    elseif clean[k] ~= nil then
+      v1[k] = clean[k]
+    end
+  end
+  return true, nil, v1
 end
 
 --- Persist an already-built EventRecord durably via coach.spool.
@@ -199,6 +324,7 @@ function M.record_prebuilt(rec, cb, write_opts)
   local dir = write_opts.spool_dir or M.get_spool_dir()
   local mirror_path = write_opts.mirror_path or M.get_path()
   state.summary_cache = nil
+  state.cached_queue_status = nil
 
   local ok_sp, sp_err, sp_info = spool.append(dir, "events", line .. "\n", {
     mirror_path = mirror_path,
@@ -249,6 +375,7 @@ function M.record_concept(candidate, opts, cb)
   end
   local dir = opts.data_dir or M.get_dir()
   local mirror_path = opts.mirror_path
+  state.cached_queue_status = nil
   local ok_sp, sp_err, sp_info = spool.append(dir, "concepts", clean, {
     mirror_path = mirror_path,
     writer_id = opts.writer_id,
@@ -280,6 +407,7 @@ function M.record_handoff(candidate, opts, cb)
   end
   local dir = opts.data_dir or M.get_dir()
   local mirror_path = opts.mirror_path
+  state.cached_queue_status = nil
   local ok_sp, sp_err, sp_info = spool.append(dir, "handoffs", clean, {
     mirror_path = mirror_path,
     writer_id = opts.writer_id,
@@ -306,12 +434,16 @@ function M.new_writer(stream, opts)
   return spool.new_writer(dir, stream or "events", opts)
 end
 
---- Identify historical pre-v4 / legacy records (including legacy `resolved_self` or missing `practice`).
+--- Identify historical pre-v4 / legacy records (including legacy `resolved_self`, `hint_escalated`,
+--- retired rule IDs like `IDE0063`, or missing `practice`).
 function M.is_legacy_event(ev)
   if type(ev) ~= "table" then
     return false
   end
   if ev.event_type == "resolved_self" or ev.outcome == "resolved_self" or ev.event_type == "hint_escalated" then
+    return true
+  end
+  if type(ev.rule_id) == "string" and RETIRED_RULE_FALLBACK[ev.rule_id] ~= nil then
     return true
   end
   if type(ev.practice) ~= "table" then
@@ -321,6 +453,116 @@ function M.is_legacy_event(ev)
     return true
   end
   return false
+end
+
+--- Non-destructively scan and migrate valid legacy records & IDs into the spool.
+--- Design invariants:
+---   * Preserves valid existing opaque `event_id`s verbatim (never regenerates them).
+---   * Never modifies or deletes legacy files (`events.jsonl`, `concept_inbox.jsonl`,
+---     `pending_diff_reviews.jsonl`, or old rotated `events.jsonl.1` / `.2`).
+---   * Flags ambiguous old rotated files instead of blindly replaying or deleting them.
+---   * Counts retired rule IDs and legacy event types (`resolved_self`, `hint_escalated`)
+---     without inventing fake analyzer codes.
+---   * Idempotent across repeated calls.
+function M.migrate_legacy_ids(opts)
+  opts = opts or {}
+  local data_dir = opts.data_dir or M.get_dir()
+  local spool_dir = opts.spool_dir or M.get_spool_dir()
+  local events_path = opts.events_path or M.get_path()
+  local concepts_path = opts.concepts_path or join_path(data_dir, "concept_inbox.jsonl")
+  local handoffs_path = opts.handoffs_path or join_path(data_dir, "pending_diff_reviews.jsonl")
+
+  local report = {
+    preserved_ids = 0,
+    legacy_events = 0,
+    retired_rule_ids = 0,
+    legacy_event_types = 0,
+    resolved_topics = {},
+    ambiguous_rotation_files = {},
+    migrated_events = 0,
+    migrated_concepts = 0,
+    migrated_handoffs = 0,
+    quarantined = 0,
+    updated_epoch = os.time(),
+  }
+
+  -- Detect old v3 rotated ledger files (events.jsonl.1, events.jsonl.2, ...).
+  -- Never delete or blindly replay ambiguous rotation offsets.
+  for i = 1, 5 do
+    local rot_path = events_path .. "." .. tostring(i)
+    local rf = io.open(rot_path, "rb")
+    if rf then
+      rf:close()
+      local bname = rot_path:match("[^/\\]+$") or rot_path
+      table.insert(report.ambiguous_rotation_files, bname)
+    end
+  end
+
+  local seen_ids = {}
+  local f = io.open(events_path, "r")
+  if f then
+    for line in f:lines() do
+      if line ~= "" then
+        local ok_dec, obj = json_decode(line)
+        if ok_dec and type(obj) == "table" then
+          local eid = obj.event_id
+          if type(eid) == "string" and eid ~= "" and not seen_ids[eid] then
+            local ok_val = policy.validate_event_record(obj)
+            if ok_val then
+              seen_ids[eid] = true
+              report.preserved_ids = report.preserved_ids + 1
+            end
+          end
+          if M.is_legacy_event(obj) then
+            report.legacy_events = report.legacy_events + 1
+          end
+          if obj.event_type == "resolved_self" or obj.event_type == "hint_escalated" or obj.outcome == "resolved_self" then
+            report.legacy_event_types = report.legacy_event_types + 1
+          end
+          if type(obj.rule_id) == "string" and RETIRED_RULE_FALLBACK[obj.rule_id] then
+            report.retired_rule_ids = report.retired_rule_ids + 1
+            local tid = M.resolve_legacy_topic_unit(obj.rule_id)
+            if tid then
+              report.resolved_topics[obj.rule_id] = tid
+            end
+          end
+        end
+      end
+    end
+    f:close()
+  end
+
+  if opts.migrate_spool ~= false then
+    local ev_mig = spool.migrate_legacy(spool_dir, "events", {
+      legacy_path = events_path,
+      validator = policy.validate_event_record,
+      quarantine_name = "events",
+    })
+    local co_mig = spool.migrate_legacy(data_dir, "concepts", {
+      legacy_path = concepts_path,
+      validator = policy.validate_concept_record,
+      quarantine_name = "concept_inbox",
+    })
+    local ho_mig = spool.migrate_legacy(data_dir, "handoffs", {
+      legacy_path = handoffs_path,
+      validator = policy.validate_handoff_record,
+      quarantine_name = "pending_diff_reviews",
+    })
+    report.migrated_events = (ev_mig and ev_mig.migrated) or 0
+    report.migrated_concepts = (co_mig and co_mig.migrated) or 0
+    report.migrated_handoffs = (ho_mig and ho_mig.migrated) or 0
+    report.quarantined = ((ev_mig and ev_mig.quarantined) or 0)
+      + ((co_mig and co_mig.quarantined) or 0)
+      + ((ho_mig and ho_mig.quarantined) or 0)
+  end
+
+  state.last_migration = report
+  state.cached_queue_status = nil
+  return report
+end
+
+function M.get_last_migration()
+  return state.last_migration
 end
 
 --- Read all events from legacy events.jsonl and committed spool segments.
@@ -779,6 +1021,7 @@ local function count_jsonl_lines(path)
 end
 
 --- Compute local spool queue lag from coach.spool cursor & segments (never blocks on network).
+--- Updates the in-memory cached queue status returned by `get_cached_queue_status()`.
 function M.queue_lag()
   local dir = M.get_dir()
   local ev_st = spool.status(M.get_spool_dir(), "events")
@@ -793,7 +1036,7 @@ function M.queue_lag()
     sync_state = "unknown"
   end
 
-  return {
+  local lag = {
     total_bytes = math.max(total_bytes, ev_st.pending_bytes or 0),
     synced_bytes = math.max(0, total_bytes - (ev_st.pending_bytes or 0)),
     unsynced_bytes = ev_st.pending_bytes or 0,
@@ -801,14 +1044,30 @@ function M.queue_lag()
     ready_segments = ev_st.ready_segments or 0,
     claimed_segments = ev_st.claimed_segments or 0,
     quarantined_events = ev_st.quarantined_count or 0,
+    quarantined_concepts = c_st.quarantined_count or 0,
+    quarantined_handoffs = h_st.quarantined_count or 0,
     held_uncertain_handoffs = h_st.held_uncertain or 0,
-    partial_tail = ev_st.partial_tail == true,
+    partial_tail = ev_st.partial_tail == true or c_st.partial_tail == true or h_st.partial_tail == true,
     sync_state = sync_state,
     disk_error = ev_st.disk_error or c_st.disk_error or h_st.disk_error or state.last_write_state == "unknown",
-    last_sync_ts = ev_st.last_sync_ts,
+    last_sync_ts = ev_st.last_sync_ts or c_st.last_sync_ts or h_st.last_sync_ts,
     concept_inbox_count = math.max(c_st.pending_count or 0, legacy_concepts),
     pending_diff_reviews = math.max(h_st.pending_count or 0, legacy_handoffs),
+    last_migration = state.last_migration,
+    updated_epoch = os.time(),
   }
+  state.cached_queue_status = lag
+  return lag
+end
+
+--- Return cached queue status without unnecessary disk rescans (no network, <1ms).
+--- Pass `{ refresh = true }` to recompute from local spool metadata.
+function M.get_cached_queue_status(opts)
+  opts = opts or {}
+  if state.cached_queue_status and not opts.refresh then
+    return state.cached_queue_status
+  end
+  return M.queue_lag()
 end
 
 return M
