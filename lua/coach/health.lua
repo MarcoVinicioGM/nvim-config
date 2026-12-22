@@ -4,7 +4,7 @@
 --   2. Active coach mode (study vs work) + rules catalog
 --   3. Treesitter c_sharp parser presence
 --   4. Roslyn C# LSP client attached?
---   5. Laya /health (live bounded GET: status, device, threads)
+--   5. Background inference status (retired in P03)
 --   6. Study Studio reachability (COACH_TUTOR_URL, bounded GET only)
 --   7. Ledger size & queue lag (events.jsonl, unsynced bytes, inbox, pending diffs)
 --   8. Daily OpenRouter spend vs soft/hard budget
@@ -155,39 +155,8 @@ function M.check()
     health.info("Roslyn C# LSP client: not currently attached (normal when no .cs buffer is open)")
   end
 
-  -- 5. Laya /health (GET only, checks HTTP 200 + status == "ok", reports device/threads)
-  local ok_s1, s1 = pcall(require, "utils.system1")
-  local laya_url = (ok_s1 and s1.get_url and s1.get_url()) or (vim.env.COACH_LAYA_URL or "http://127.0.0.1:8720")
-  if offline_mode then
-    health.info(string.format("Laya /health (%s): probe skipped (offline / no-download mode)", laya_url))
-  else
-    local laya_code, laya_body, laya_err = bounded_http_get(laya_url .. "/health")
-    if laya_code == 200 and laya_body then
-      local ok_j, data = pcall(vim.json.decode, laya_body)
-      if ok_j and type(data) == "table" and data.status == "ok" then
-        health.ok(
-          string.format(
-            "Laya /health (%s): status=%s, device=%s, threads=%s, default_model=%s",
-            laya_url,
-            tostring(data.status),
-            tostring(data.device or "?"),
-            tostring(data.threads or "?"),
-            tostring(data.default_model or "?")
-          )
-        )
-      else
-        health.warn(string.format("Laya /health (%s): HTTP 200 but unexpected payload", laya_url))
-      end
-    else
-      health.warn(
-        string.format(
-          "Laya /health (%s): offline (%s) — Tier 0/1 local coaching still works",
-          laya_url,
-          tostring(laya_err or ("HTTP " .. tostring(laya_code)))
-        )
-      )
-    end
-  end
+  -- 5. Background inference retired (P03)
+  health.info("Background inference (Laya): retired (P03) — local deterministic coaching active")
 
   -- 6. Study Studio bridge & reachability (COACH_TUTOR_URL, GET only)
   local ok_br, bridge = pcall(require, "coach.bridge")

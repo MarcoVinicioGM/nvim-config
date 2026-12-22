@@ -11,7 +11,7 @@ local config = {
   chunk_chars = 3200, -- ~800 tokens
   overlap_chars = 400,
   top_k = 3,
-  candidates = 10, -- TF-IDF prefilter width before reranking
+  candidates = 10, -- TF-IDF prefilter width
   similarity_threshold = 0.3,
   model = "micro", -- cheap + precise is all RAG needs
 }
@@ -161,7 +161,7 @@ local function load_index()
   return state.index
 end
 
--- ==================== RETRIEVAL (TF-IDF prefilter, optional Laya rerank) ====================
+-- ==================== RETRIEVAL (TF-IDF prefilter) ====================
 local function tfidf_top(query, idx, k)
   local qv = TFIDF.vectorize(query, idx.vocab, idx.df, idx.n)
   local sims = {}
@@ -191,51 +191,7 @@ local function retrieve(query, callback)
   end
 
   local candidates = tfidf_top(query, idx, config.candidates)
-
-  -- Rerank candidates with the System 1 sidecar when available.
-  local system1_ok, system1 = pcall(require, "utils.system1")
-  if system1_ok and #candidates > 1 then
-    local scored, done_count = {}, 0
-    local finish = function()
-      table.sort(candidates, function(a, b)
-        local sa = scored[a.text] or a.score
-        local sb = scored[b.text] or b.score
-        return sa > sb
-      end)
-      callback(vim.list_slice(candidates, 1, math.min(config.top_k, #candidates)))
-    end
-    for _, c in ipairs(candidates) do
-      local payload = string.format("Query:\n%s\n\nPassage:\n%s", query, c.text:sub(1, 900))
-      system1.predict(
-        payload,
-        {
-          relevance = {
-            type = "score",
-            instructions = "How relevant is this passage to the query?",
-            criteria = { "irrelevant", "related", "directly answers it" },
-          },
-        },
-        function(result)
-          done_count = done_count + 1
-          if result and result.answers and result.answers.relevance ~= nil then
-            local rel = result.answers.relevance
-            local num = tonumber(rel)
-            if not num and type(rel) == "table" then
-              num = tonumber(rel["directly answers it"]) or tonumber(rel.score)
-            end
-            if num then
-              scored[c.text] = num
-            end
-          end
-          if done_count == #candidates then
-            finish()
-          end
-        end
-      )
-    end
-  else
-    callback(vim.list_slice(candidates, 1, math.min(config.top_k, #candidates)))
-  end
+  callback(vim.list_slice(candidates, 1, math.min(config.top_k, #candidates)))
 end
 
 -- ==================== LLM ====================
@@ -301,63 +257,6 @@ function M.explain_diagnostics()
   local listed = {}
   for i, d in ipairs(diags) do
     table.insert(listed, string.format("%d. [L%d] %s", i, d.lnum + 1, d.message))
-  end
-
-  -- System 1 triage when available: which diagnostics are real bugs vs noise.
-  local system1_ok, system1 = pcall(require, "utils.system1")
-  if system1_ok then
-    local criteria, seen_lines = {}, {}
-    for _, d in ipairs(diags) do
-      local ln = tostring(d.lnum + 1)
-      if not seen_lines[ln] then
-        seen_lines[ln] = true
-        table.insert(criteria, ln)
-      end
-    end
-    if #criteria > 0 then
-      system1.predict(
-        table.concat(listed, "\n"),
-        {
-          triage = {
-            type = "choice",
-            instructions = "Which diagnostic should a senior engineer look at first?",
-            criteria = criteria,
-          },
-        },
-        function(result)
-          local answer = result and result.answers and result.answers.triage
-          if not answer then
-            return
-          end
-          local parsed = system1.extract_choice and system1.extract_choice(answer) or nil
-          if not parsed then
-            if type(answer) == "table" then
-              local label, conf = nil, 0
-              for k, v in pairs(answer) do
-                if type(v) == "number" and v > conf then
-                  label, conf = k, v
-                end
-              end
-              if label then
-                parsed = { label = label, confidence = conf }
-              end
-            elseif type(answer) == "string" then
-              parsed = { label = answer, confidence = 1.0 }
-            end
-          end
-          if parsed and parsed.label and parsed.confidence and parsed.confidence >= 0.6 then
-            vim.notify(
-              string.format(
-                "Triage: look at line %s first (%.0f%% local confidence)",
-                parsed.label,
-                parsed.confidence * 100
-              ),
-              vim.log.levels.INFO
-            )
-          end
-        end
-      )
-    end
   end
 
   local txt = table.concat(listed, "\n")

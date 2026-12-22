@@ -42,6 +42,11 @@ local SUITES = {
     desc = "P02: policy gating, unknown origin denial, canaries, legacy quarantine, sibling/junction/drift, credential & header isolation",
   },
   {
+    name = "no_inference",
+    module = "suites.no_inference",
+    desc = "P03: zero background inference on save, answer, capture, staged review; manual intent picker & TF-IDF preserved; Laya retired",
+  },
+  {
     name = "profiles",
     module = "suites.profiles",
     desc = "P04: version profile selection, isolated root/lockfile, compat spec graph, no-download fallback, VeryLazy handoff, offline health",

@@ -1,7 +1,7 @@
 -- tests/suites/privacy.lua
 -- P02 privacy & policy suite:
 --   * Gates config/ai.lua, coach/bridge.lua, coach/capture.lua, plugins/csharp-docs.lua,
---     and utils/system1.lua before any outbound request.
+--     and plugins/csharp-docs.lua before any outbound request.
 --   * Verifies unknown/employer/unresolved origins are denied everywhere.
 --   * Verifies sibling paths, junctions/symlinks, Windows drive/UNC normalization, and changed roots/drift.
 --   * Plants canaries in visual selection, signature, note, nested field, and old queues;
@@ -102,7 +102,6 @@ local function reset_all_env_and_modules(ctx)
   vim.env.OPENROUTER_API_KEY = nil
   vim.env.COACH_TUTOR_TOKEN = nil
   vim.env.COACH_TUTOR_URL = nil
-  vim.env.COACH_LAYA_URL = nil
   vim.env.AI_API_BASE = nil
   vim.env.AI_LOCAL_MODEL = nil
   vim.env.AI_TRUSTED_BASES = nil
@@ -125,9 +124,6 @@ local function reset_all_env_and_modules(ctx)
   diff_coach.set_pending_queue_path(nil)
   local ladder = require("coach.ladder")
   ladder.set_mode("auto")
-  local s1 = require("utils.system1")
-  s1.set_url(nil)
-  s1.reset()
 end
 
 M.tests = {
@@ -142,7 +138,6 @@ M.tests = {
       local ai = require("config.ai")
       local bridge = require("coach.bridge")
       local capture = require("coach.capture")
-      local s1 = require("utils.system1")
       local ladder = require("coach.ladder")
 
       -- Even with secrets set and work mode requested, a fresh machine starts CLOSED.
@@ -211,18 +206,7 @@ M.tests = {
       A.falsy(doc_ok, "csharp-docs AI expansion must deny unknown origin")
       A.match(doc_err, "denied_origin:unknown", "csharp-docs must report denied unknown origin")
 
-      -- 5. utils/system1.lua
-      local s1_err, s1_avail_ok
-      s1.available(function(ok)
-        s1_avail_ok = ok
-      end, { bufnr = buf })
-      s1.decide({ question = "triage", state = "code", bufnr = buf }, function(_, err)
-        s1_err = err
-      end)
-      A.falsy(s1_avail_ok, "system1.available must deny unknown origin")
-      A.match(s1_err, "denied_origin:unknown", "system1.decide must deny unknown origin")
-
-      -- Zero outbound HTTP/process/open calls across all 5 modules!
+      -- Zero outbound HTTP/process/open calls across all 4 modules!
       A.eq(#ctx.http.http_calls, 0, "unknown origin must trigger zero network calls")
       A.eq(#ctx.http.open_calls, 0, "unknown origin must trigger zero vim.ui.open calls")
 
@@ -329,7 +313,6 @@ M.tests = {
       local ai = require("config.ai")
       local bridge = require("coach.bridge")
       local capture = require("coach.capture")
-      local s1 = require("utils.system1")
 
       policy.set_personal_roots({ roots.personal })
       vim.env.OPENROUTER_API_KEY = "sk-or-drift-key"
@@ -351,14 +334,12 @@ M.tests = {
       A.falsy(ok_after, "changed buffer root must fail verify_origin")
       A.eq(reason_after, "origin_root_drift", "reason must report origin_root_drift")
 
-      local ai_err, s1_err, br_res
+      local ai_err, br_res
       ai.call_ai({ origin = origin, prompt = "test", callback = function(_, err) ai_err = err end })
-      s1.decide({ origin = origin, question = "q", state = "s" }, function(_, err) s1_err = err end)
       bridge.flush_events({ origin = origin }, function(res) br_res = res end)
       local cap_e, cap_err = capture.capture_symbol("IDisposable", { origin = origin, silent = true })
 
       A.match(ai_err, "origin_root_drift", "config.ai must cancel on root drift")
-      A.match(s1_err, "origin_root_drift", "system1 must cancel on root drift")
       A.truthy(br_res and br_res.blocked, "bridge must cancel on root drift")
       A.eq(cap_e, nil, "capture must cancel on root drift")
       A.eq(cap_err, "origin_root_drift", "capture must report origin_root_drift")
@@ -1114,97 +1095,17 @@ M.tests = {
   },
 
   {
-    name = "legacy_classifier_transport_gated",
+    name = "legacy_classifier_retired",
     fn = function(ctx)
       local A = ctx.assert
       reset_all_env_and_modules(ctx)
 
-      local CANARY_SNIP = "CANARY_CLASSIFIER_SNIPPET_4242"
-      local roots = make_temp_roots(ctx, "s1")
       local policy = require("coach.policy")
-      local s1 = require("utils.system1")
-
-      policy.set_personal_roots({ roots.personal })
-      vim.env.OPENROUTER_API_KEY = "sk-or-never-for-laya"
-      vim.env.COACH_TUTOR_TOKEN = "tok-never-for-laya"
-
-      local work_origin = policy.capture_origin({ path = vim.fs.joinpath(roots.personal, "Program.cs") })
-      local study_origin = policy.capture_origin({ path = vim.fs.joinpath(roots.personal_study, "Lab.cs") })
-
-      -- 1. Study mode blocked before any request.
-      local st_err
-      s1.decide({ origin = study_origin, question = "triage", state = CANARY_SNIP }, function(_, err)
-        st_err = err
-      end)
-      A.match(st_err, "denied_study_mode", "classifier must deny study mode")
-
-      -- 2. Non-loopback & lookalike URLs blocked before any request!
-      for _, bad_url in ipairs({
-        "https://openrouter.ai/api/v1",
-        "http://127.0.0.1.evil.com:8720",
-        "https://laya.evil.com",
-      }) do
-        s1.set_url(bad_url)
-        local u_err
-        s1.decide({ origin = work_origin, question = "triage", state = CANARY_SNIP }, function(_, err)
-          u_err = err
-        end)
-        A.match(u_err, "classifier_must_be_loopback", "non-loopback classifier URL must be denied: " .. bad_url)
-      end
-      A.eq(#ctx.http.http_calls, 0, "denied classifier calls must trigger zero HTTP calls")
-
-      -- 3. Loopback classifier on personal work root: zero bearer headers, and vim.system fallback keeps body out of argv!
-      s1.set_url("http://127.0.0.1:8720")
-      s1.reset()
-      local orig_curl_preload = package.preload["plenary.curl"]
-      local orig_curl_loaded = package.loaded["plenary.curl"]
-      package.preload["plenary.curl"] = function()
-        error("plenary.curl disabled for classifier argv test")
-      end
-      package.loaded["plenary.curl"] = nil
-
-      local sys_calls = {}
-      ctx.http.mock_system(function(call, on_exit)
-        table.insert(sys_calls, call)
-        local out
-        if call.raw:find("/health", 1, true) then
-          out = '{"status":"ok","device":"cpu","threads":4}\n__LAYA_HTTP_STATUS__:200'
-        else
-          out = '{"label":"skip","confidence":0.9,"task":"choice"}\n__LAYA_HTTP_STATUS__:200'
-        end
-        if on_exit then
-          on_exit({ code = 0, stdout = out, stderr = "" })
-        end
-        return { wait = function() return { code = 0 } end }
-      end)
-
-      local ok_run, err_run = pcall(function()
-        local done = false
-        local res_out = nil
-        s1.decide({ origin = work_origin, question = "triage", state = CANARY_SNIP }, function(res)
-          res_out = res
-          done = true
-        end)
-        A.truthy(ctx.wait_until(function() return done end, 500), "authorized loopback classifier call should complete")
-        A.eq(res_out and res_out.label, "skip", "classifier response parsed")
-        A.eq(#sys_calls, 2, "health + decide should run via vim.system fallback")
-        for _, sc in ipairs(sys_calls) do
-          local argv_str = table.concat(vim.tbl_map(tostring, sc.cmd), " ")
-          A.falsy(argv_str:find(CANARY_SNIP, 1, true), "snippet canary MUST NOT appear in classifier argv")
-          A.falsy(argv_str:find("Authorization", 1, true), "classifier must never send Authorization header")
-          A.falsy(argv_str:find("sk-or-never-for-laya", 1, true), "classifier must never receive OpenRouter key")
-          A.falsy(argv_str:find("tok-never-for-laya", 1, true), "classifier must never receive Studio token")
-          A.truthy(argv_str:find("--max-redirs 0", 1, true), "classifier must disable redirects")
-        end
-      end)
-
-      package.preload["plenary.curl"] = orig_curl_preload
-      package.loaded["plenary.curl"] = orig_curl_loaded
-      reset_all_env_and_modules(ctx)
-
-      if not ok_run then
-        error(err_run, 0)
-      end
+      local ok_s1 = pcall(require, "utils.system1")
+      A.falsy(ok_s1, "utils.system1 must be retired (P03)")
+      A.eq(policy.authorize_classifier_request, nil, "authorize_classifier_request must be removed")
+      A.eq(policy.classify_classifier_destination, nil, "classify_classifier_destination must be removed")
+      A.eq(#ctx.http.http_calls, 0, "no HTTP calls triggered")
     end,
   },
 

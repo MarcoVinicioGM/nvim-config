@@ -432,15 +432,13 @@ function M.explain_here(opts)
   maybe_socratic_guard("<leader>aw (What is this?)", dispatch_here, opts)
 end
 
--- ==================== SMART ROUTER (System 1) ====================
--- One keymap: type a request, a fast local classifier routes it to the right
--- intent. Falls back to vim.ui.select when the System 1 sidecar is absent.
+-- ==================== MANUAL INTENT PICKER ====================
+-- One keymap: type a request, pick the intent manually, and preserve the typed prompt.
 function M.ask_smart()
   vim.ui.input({ prompt = "AI (describe what you want): " }, function(input)
     if not input or input == "" then
       return
     end
-    local ok_s1, system1 = pcall(require, "utils.system1")
 
     local route = function(label)
       local intent = label
@@ -453,40 +451,15 @@ function M.ask_smart()
       M.ask(intent, { user_prompt = input })
     end
 
-    if ok_s1 and system1 then
-      system1.choice(input, {
-        instructions = "What does the user want done with their code?",
-        criteria = { "explain", "test", "refactor", "docstring", "question" },
-      }, function(result)
-        if result and result.confidence and result.confidence >= 0.6 then
-          vim.notify(
-            string.format("Routed: %s (%.0f%% local)", result.label, result.confidence * 100),
-            vim.log.levels.INFO
-          )
-          route(result.label)
-        else
-          vim.ui.select(
-            { "explain", "test", "refactor", "docstring", "question" },
-            { prompt = "Pick intent" },
-            function(choice)
-              if choice then
-                route(choice)
-              end
-            end
-          )
+    vim.ui.select(
+      { "explain", "test", "refactor", "docstring", "question" },
+      { prompt = "Pick intent" },
+      function(choice)
+        if choice then
+          route(choice)
         end
-      end)
-    else
-      vim.ui.select(
-        { "explain", "test", "refactor", "docstring", "question" },
-        { prompt = "Pick intent" },
-        function(choice)
-          if choice then
-            route(choice)
-          end
-        end
-      )
-    end
+      end
+    )
   end)
 end
 

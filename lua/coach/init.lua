@@ -1,7 +1,7 @@
 -- coach/init.lua
 -- Entry point for the local-first C# Coach (Phase 2 + Phase 3).
 -- Zero external dependencies required; degrades cleanly offline without
--- Roslyn, dotnet, git, neotest, nvim-dap, or Laya.
+-- Roslyn, dotnet, git, neotest, or nvim-dap.
 
 local M = {}
 
@@ -12,12 +12,9 @@ local ui = require("coach.ui")
 local keymaps = require("coach.keymaps")
 
 M.config = {
-  laya_url = vim.env.COACH_LAYA_URL or "http://127.0.0.1:8720",
   tutor_url = vim.env.COACH_TUTOR_URL or "http://127.0.0.1:8850",
   study_markers = { ".coach-study", "CURRICULUM.md", ".study-mode" },
   debounce_ms = 400, -- Tier 0/1 scan debounce on save/DiagnosticChanged
-  tier2_debounce_ms = 900, -- C4: >=800ms debounce for async CPU Laya (~340ms/call)
-  tier2_noise_gate = true,
   hunk_scoped = true,
   whisper_mode = true,
 }
@@ -25,7 +22,6 @@ M.config = {
 local state = {
   initialized = false,
   timers = {}, -- [bufnr] = uv_timer (Tier 0/1)
-  tier2_timers = {}, -- [bufnr] = uv_timer (Tier 2 Laya noise gate)
 }
 
 local function project_root_for(bufnr)
@@ -57,68 +53,6 @@ local function cancel_timer(map, bufnr)
   end
 end
 
-local function snippet_for_episode(bufnr, ep)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    return ep.message or ""
-  end
-  local total = vim.api.nvim_buf_line_count(bufnr)
-  local s = math.max(0, (ep.lnum or 0) - 3)
-  local e = math.min(total, (ep.end_lnum or ep.lnum or 0) + 5)
-  return table.concat(vim.api.nvim_buf_get_lines(bufnr, s, e, false), "\n")
-end
-
---- Schedule debounced (>=800ms per C4) async Tier 2 Laya noise-gate pass for newly surfaced L0 episodes.
---- Runs sequentially (max 1-3 episodes), 1500ms hard timeout; degrades to Tier 0/1 when offline.
-local function schedule_tier2_noise_gate(bufnr, episodes)
-  if not M.config.tier2_noise_gate or not episodes or #episodes == 0 then
-    return
-  end
-  cancel_timer(state.tier2_timers, bufnr)
-
-  local candidates = {}
-  for _, ep in ipairs(episodes) do
-    if (ep.max_level_viewed or 0) == 0 and not ep.tier2_checked then
-      table.insert(candidates, ep)
-    end
-  end
-  if #candidates == 0 then
-    return
-  end
-
-  local delay = math.max(800, tonumber(M.config.tier2_debounce_ms) or 900)
-  local timer = vim.uv.new_timer()
-  state.tier2_timers[bufnr] = timer
-  timer:start(
-    delay,
-    0,
-    vim.schedule_wrap(function()
-      cancel_timer(state.tier2_timers, bufnr)
-      if not vim.api.nvim_buf_is_valid(bufnr) then
-        return
-      end
-      local idx = 1
-      local function check_next()
-        if idx > #candidates or not vim.api.nvim_buf_is_valid(bufnr) then
-          return
-        end
-        local ep = candidates[idx]
-        idx = idx + 1
-        ep.tier2_checked = true
-        local snippet = snippet_for_episode(bufnr, ep)
-        ladder.triage_finding_laya(ep, snippet, function(res)
-          if res and res.decision == "stay_silent" and vim.api.nvim_buf_is_valid(bufnr) then
-            if ladder.suppress_episode(bufnr, ep.id) then
-              ui.publish_hints(bufnr, ladder.get_episodes(bufnr))
-            end
-          end
-          check_next()
-        end)
-      end
-      check_next()
-    end)
-  )
-end
-
 function M.scan_buffer(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -143,10 +77,6 @@ function M.scan_buffer(bufnr, opts)
 
   ui.publish_hints(bufnr, episodes)
 
-  if opts and opts.run_tier2 then
-    schedule_tier2_noise_gate(bufnr, episodes)
-  end
-
   return episodes
 end
 
@@ -167,7 +97,7 @@ local function schedule_scan(bufnr, is_save)
     vim.schedule_wrap(function()
       cancel_timer(state.timers, bufnr)
       if vim.api.nvim_buf_is_valid(bufnr) then
-        M.scan_buffer(bufnr, { run_tier2 = is_save })
+        M.scan_buffer(bufnr)
       end
     end)
   )
@@ -328,13 +258,6 @@ end
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
 
-  if M.config.laya_url then
-    local ok_s1, s1 = pcall(require, "utils.system1")
-    if ok_s1 and s1.set_url then
-      s1.set_url(M.config.laya_url)
-    end
-  end
-
   local ok_b, bridge = pcall(require, "coach.bridge")
   if ok_b and opts and opts.tutor_url and bridge.set_url then
     bridge.set_url(opts.tutor_url)
@@ -378,7 +301,6 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       cancel_timer(state.timers, ev.buf)
-      cancel_timer(state.tier2_timers, ev.buf)
       ladder.clear_buffer(ev.buf)
     end,
   })

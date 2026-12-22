@@ -1,7 +1,7 @@
 -- coach/ladder.lua
 -- Socratic ladder state machine (L0-L5), anti-annoyance governor,
 -- dismiss-and-memorize persistence, automatic buffer-fix verifier,
--- Tier 2 Laya noise-gate & self-explanation grading, and Tier 3 L4/L5
+-- local rubric self-explanation tracking, and Tier 3 L4/L5
 -- OpenRouter escalation with 30-day disk cache.
 --
 -- Mode policy (PLAN §3):
@@ -22,7 +22,6 @@ local THRASH_WINDOW_SEC = 30 -- rapid save thrash window
 local THRASH_MAX_SAVES = 3 -- >3 saves in 30s suppresses nudges
 local EPISODE_TTL_SEC = 15 * 60 -- auto-verify fix window
 local HINT_CACHE_TTL_SEC = 30 * 86400 -- 30-day L4/L5 disk cache
-local LAYA_TIMEOUT_MS = 1500 -- hard timeout per C4 (~340ms measured CPU latency)
 
 local STATE_BY_LEVEL = {
   [0] = "L0_SIGNAL",
@@ -541,97 +540,13 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
   })
 end
 
--- ==================== TIER 2: LAYA NOISE GATE & SELF-EXPLANATION ====================
+-- ==================== SELF-EXPLANATION RUBRIC (LOCAL ONLY) ====================
 
---- Async Tier 2 Laya noise gate (C4: never sync/keystroke; debounced >=800ms or explicit).
---- Degrades to "nudge" (Tier 0/1 heuristic) if Laya is offline, times out (>1500ms), or low confidence.
-function M.triage_finding_laya(finding, code_snippet, cb)
-  local ok_s1, s1 = pcall(require, "utils.system1")
-  if not ok_s1 or not s1.decide then
-    cb({ decision = "nudge", source = "fallback" })
-    return
-  end
-
-  local snippet = (code_snippet or finding.message or ""):sub(1, 600)
-  s1.decide({
-    question = "Is this C# code a real habit opportunity worth nudging on, or incomplete WIP scaffolding that should stay silent?",
-    options = { "nudge", "stay_silent" },
-    state = string.format("Rule: %s\nMessage: %s\nCode:\n%s", finding.rule_id or "", finding.message or "", snippet),
-    task = "choice",
-    timeout_ms = LAYA_TIMEOUT_MS,
-  }, function(res, err)
-    if not res or err then
-      cb({ decision = "nudge", source = "fallback", error = err })
-      return
-    end
-    local label = tostring(res.label or "nudge")
-    local conf = tonumber(res.confidence) or 0
-    if label == "stay_silent" and conf >= 0.65 then
-      cb({
-        decision = "stay_silent",
-        confidence = conf,
-        latency_ms = res.latency_ms,
-        escalate = res.escalate,
-        source = "laya",
-      })
-    else
-      cb({
-        decision = "nudge",
-        confidence = conf,
-        latency_ms = res.latency_ms,
-        escalate = res.escalate,
-        source = "laya",
-      })
-    end
-  end)
-end
-
---- Async Tier 2 Laya grader for explicit `[a]` self-explanation submissions.
---- Returns { verdict = "got_it"|"partial"|"guessing"|nil, confidence, latency_ms, source = "laya"|"offline" }.
-function M.grade_explanation(ep, answer_text, cb)
+--- Return the canonical mechanism rubric for honest local self-grading (zero background inference).
+function M.grade_explanation(ep, _answer_text, cb)
   local rule = rules.get(ep.rule_id) or {}
   local rubric = rule.mechanism_rubric or "Verify against the official Microsoft Learn documentation."
-
-  local ok_s1, s1 = pcall(require, "utils.system1")
-  if not ok_s1 or not s1.decide then
-    cb({ verdict = nil, source = "offline", rubric = rubric })
-    return
-  end
-
-  s1.decide({
-    question = "Compare the learner's explanation to the canonical C# mechanism rubric. Did they explain the mechanism accurately (got_it), partially (partial), or guess (guessing)?",
-    options = { "got_it", "partial", "guessing" },
-    state = string.format(
-      "Rule: %s (%s)\nCanonical rubric: %s\nLearner explanation: %s",
-      ep.rule_id or "",
-      rule.title or "",
-      rubric,
-      tostring(answer_text or ""):sub(1, 500)
-    ),
-    task = "choice",
-    timeout_ms = LAYA_TIMEOUT_MS,
-  }, function(res, err)
-    if not res or err then
-      cb({ verdict = nil, source = "offline", rubric = rubric, error = err })
-      return
-    end
-    local label = tostring(res.label or "")
-    if label ~= "got_it" and label ~= "partial" and label ~= "guessing" then
-      cb({ verdict = nil, source = "offline", rubric = rubric })
-      return
-    end
-    local passed = (label == "got_it")
-    M.record_self_explanation(ep, passed, "laya")
-    cb({
-      verdict = label,
-      passed = passed,
-      confidence = tonumber(res.confidence) or 0,
-      latency_ms = res.latency_ms,
-      escalate = res.escalate,
-      source = "laya",
-      rubric = rubric,
-    })
-  end)
+  cb({ verdict = nil, source = "offline", rubric = rubric })
 end
 
 function M.record_self_explanation(ep, passed, llm_tier)
@@ -915,21 +830,6 @@ function M.process_findings(bufnr, findings, ctx)
 
   state.active_episodes[bufnr] = still_active
   return still_active, resolved, nil
-end
-
---- Remove an active episode suppressed retroactively by async Tier 2 Laya noise gate.
-function M.suppress_episode(bufnr, episode_id)
-  local list = state.active_episodes[bufnr]
-  if not list then
-    return false
-  end
-  for i = #list, 1, -1 do
-    if list[i].id == episode_id and (list[i].max_level_viewed or 0) == 0 then
-      table.remove(list, i)
-      return true
-    end
-  end
-  return false
 end
 
 -- ==================== AUTO-VERIFY FIX ON SAVE ====================

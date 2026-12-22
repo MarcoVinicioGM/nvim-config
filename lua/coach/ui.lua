@@ -255,39 +255,8 @@ render_card = function(ep, extra_notice)
           if not answer or vim.trim(answer) == "" then
             return
           end
-          render_card(ep, "_Checking explanation…_")
           ladder.grade_explanation(ep, answer, function(res)
-            if res.source == "laya" and res.verdict then
-              local lat = res.latency_ms and string.format(" (Laya %.0fms)", res.latency_ms) or ""
-              if res.verdict == "got_it" then
-                render_card(
-                  ep,
-                  string.format(
-                    "**Verified%s:** Mechanism nailed. Edit the buffer and save — Coach will auto-verify the fix.",
-                    lat
-                  )
-                )
-              elseif res.verdict == "partial" then
-                render_card(
-                  ep,
-                  string.format(
-                    "**Partial%s:** You have part of the mechanism, not the full CLR cause. Verify with `[d]` official doc or refine your explanation with `[a]` (L5 stays gated until verified).",
-                    lat
-                  )
-                )
-              else
-                render_card(
-                  ep,
-                  string.format(
-                    "**Verify, don't guess%s:** That reads like speculation. Check `[d]` Microsoft Learn docs or inspect in the debugger (`<leader>td`) before advancing.",
-                    lat
-                  )
-                )
-              end
-              return
-            end
-
-            -- Offline fallback: honest self-grade against canonical rubric
+            -- Honest self-grade against canonical rubric (no background inference)
             local rubric = res.rubric or rule.mechanism_rubric or "Verify against the official Microsoft Learn doc."
             vim.ui.select(
               { "Yes — matched mechanism", "No — guessed / missed" },

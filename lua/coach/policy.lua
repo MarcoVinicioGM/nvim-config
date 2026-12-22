@@ -29,7 +29,6 @@ local ALLOWED_SETTING_KEYS = {
   AI_TRUSTED_BASES = true,
   COACH_TUTOR_URL = true,
   COACH_TUTOR_TOKEN = true,
-  COACH_LAYA_URL = true,
   COACH_PLANE_MODE = true,
   COACH_POLICY_PATH = true,
 }
@@ -1631,38 +1630,6 @@ function M.classify_studio_destination(base_url, endpoint_path, method)
   }
 end
 
---- Classify legacy classifier (Laya) destination: loopback ONLY, zero bearer credentials.
-function M.classify_classifier_destination(base_url, endpoint_path)
-  local clean_base = tostring(base_url or ""):gsub("/+$", "")
-  local parsed_base, berr = M.parse_url(clean_base)
-  if not parsed_base or parsed_base.query ~= nil or parsed_base.fragment ~= nil then
-    return {
-      allowed = false,
-      reason = "invalid_classifier_url:" .. tostring(berr),
-    }
-  end
-  if not M.is_loopback_host(parsed_base.host) then
-    return {
-      allowed = false,
-      reason = "classifier_must_be_loopback",
-    }
-  end
-  local full_url = clean_base .. tostring(endpoint_path or "")
-  local parsed_full, ferr = M.parse_url(full_url)
-  if not parsed_full then
-    return {
-      allowed = false,
-      reason = "invalid_classifier_endpoint:" .. tostring(ferr),
-    }
-  end
-  return {
-    allowed = true,
-    url = full_url,
-    parsed = parsed_full,
-    reason = nil,
-  }
-end
-
 -- ==================== AUTHORIZATION GATES ====================
 
 local function resolve_or_verify_origin(opts)
@@ -1809,40 +1776,6 @@ function M.authorize_capture(opts)
     return { allowed = false, reason = "denied_origin:" .. tostring(origin.root_class or "unknown") }
   end
   return { allowed = true, origin = origin }
-end
-
---- Gate legacy classifier (Laya) transport in utils/system1.lua before any request.
-function M.authorize_classifier_request(opts)
-  M.load_settings()
-  M.load_policy_file()
-  opts = opts or {}
-
-  local origin, oerr = resolve_or_verify_origin(opts)
-  if not origin then
-    return { allowed = false, reason = oerr or "origin_drift" }
-  end
-
-  if origin.root_class ~= "personal" then
-    return { allowed = false, reason = "denied_origin:" .. tostring(origin.root_class or "unknown") }
-  end
-
-  if opts.carries_source ~= false and origin.mode == "study" then
-    return { allowed = false, reason = "denied_study_mode" }
-  end
-
-  local base_url = opts.base_url or M.get_setting("COACH_LAYA_URL") or "http://127.0.0.1:8720"
-  local dest = M.classify_classifier_destination(base_url, opts.endpoint_path or "/decide")
-  if not dest.allowed then
-    return { allowed = false, reason = dest.reason or "classifier_destination_denied", dest = dest }
-  end
-
-  return {
-    allowed = true,
-    origin = origin,
-    dest = dest,
-    url = dest.url,
-    headers = { ["Content-Type"] = "application/json" },
-  }
 end
 
 -- ==================== DOC URL CATALOG & OPEN GATE ====================

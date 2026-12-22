@@ -2,7 +2,7 @@
 -- Commit-time Socratic Diff Coach (<leader>md, PLAN §4 Rank 3):
 --   1. Async `vim.system({"git", "diff", "--cached", "--unified=3", "--", "*.cs"})`
 --   2. Tier 0 scan of ADDED lines only via coach.detectors
---   3. Tier 2 Laya sequential triage of ambiguous hunks (hard 1500ms timeout, heuristic fallback)
+--   3. Deterministic heuristic triage of ambiguous hunks (zero background inference)
 --   4. Interactive Socratic hunk review float (reusing utils.ui-helpers):
 --      <CR> jump, [n] next hint, ]/[ cycle hunks, [d] doc, [s] queue pending handoff
 --      for Phase 4 sync (metadata-only), [x] dismiss, [q] close.
@@ -15,9 +15,6 @@ local ladder = require("coach.ladder")
 local ledger = require("coach.ledger")
 local policy = require("coach.policy")
 local ui_helpers = require("utils.ui-helpers")
-
-local LAYA_TIMEOUT_MS = 1500
-local MAX_AMBIGUOUS_LAYA_HUNKS = 3
 
 local diff_buf_mgr = ui_helpers.create_buffer_manager("CoachDiff")
 local diff_win_mgr = ui_helpers.create_window_manager(diff_buf_mgr)
@@ -163,7 +160,7 @@ function M.scan_hunks(hunks)
   return flagged, ambiguous
 end
 
--- ==================== TIER 2: SEQUENTIAL LAYA HUNK TRIAGE ====================
+-- ==================== HEURISTIC HUNK TRIAGE ====================
 
 local function heuristic_triage(hunk)
   local nontrivial = count_nontrivial_added(hunk.added_lines)
@@ -177,89 +174,22 @@ local function heuristic_triage(hunk)
   return { source = "heuristic", decision = "skip" }
 end
 
---- Sequentially triage up to MAX_AMBIGUOUS_LAYA_HUNKS ambiguous hunks with Laya (C4: never parallel-blast CPU).
---- Degrades cleanly to heuristic when Laya is offline or slow.
+--- Deterministically triage ambiguous hunks using local line-count heuristics (no background inference).
 function M.triage_hunks(ambiguous, cb)
   if not ambiguous or #ambiguous == 0 then
     cb({})
     return
   end
 
-  local ok_s1, s1 = pcall(require, "utils.system1")
-  if not ok_s1 or not s1.decide then
-    local kept = {}
-    for _, h in ipairs(ambiguous) do
-      local t = heuristic_triage(h)
-      h.triage = t
-      if t.decision == "review" then
-        table.insert(kept, h)
-      end
-    end
-    cb(kept)
-    return
-  end
-
-  local limit = math.min(#ambiguous, MAX_AMBIGUOUS_LAYA_HUNKS)
   local kept = {}
-  local idx = 1
-
-  local function next_hunk()
-    if idx > limit then
-      cb(kept)
-      return
+  for _, h in ipairs(ambiguous) do
+    local t = heuristic_triage(h)
+    h.triage = t
+    if t.decision == "review" then
+      table.insert(kept, h)
     end
-    local hunk = ambiguous[idx]
-    idx = idx + 1
-
-    local preview_lines = {}
-    for _, item in ipairs(hunk.added_lines) do
-      table.insert(preview_lines, "+ " .. item.text)
-    end
-    local snippet = table.concat(preview_lines, "\n"):sub(1, 900)
-
-    s1.decide({
-      question = "Does this staged C# diff hunk contain a non-trivial design, nullability, disposal, async, or edge-case question worth Socratic pre-commit review?",
-      options = { "review", "skip" },
-      state = string.format("Header: %s\nAdded C# lines:\n%s", hunk.header or "", snippet),
-      task = "choice",
-      timeout_ms = LAYA_TIMEOUT_MS,
-    }, function(res, err)
-      if not res or err then
-        -- Offline/timeout: fall back to heuristic for this and remaining hunks
-        local t = heuristic_triage(hunk)
-        hunk.triage = t
-        if t.decision == "review" then
-          table.insert(kept, hunk)
-        end
-        for rem = idx, limit do
-          local rh = ambiguous[rem]
-          local rt = heuristic_triage(rh)
-          rh.triage = rt
-          if rt.decision == "review" then
-            table.insert(kept, rh)
-          end
-        end
-        cb(kept)
-        return
-      end
-
-      local label = tostring(res.label or "skip")
-      local conf = tonumber(res.confidence) or 0
-      hunk.triage = {
-        source = "laya",
-        decision = label,
-        confidence = conf,
-        latency_ms = res.latency_ms,
-        question = "Pre-commit check (Laya triage): trace the nullability, exception paths, and resource lifetimes of this added C# block before committing.",
-      }
-      if label == "review" and conf >= 0.55 then
-        table.insert(kept, hunk)
-      end
-      next_hunk()
-    end)
   end
-
-  next_hunk()
+  cb(kept)
 end
 
 -- ==================== METADATA-ONLY DIFF HANDOFF (PHASE 4 BRIDGE) ====================
@@ -468,7 +398,7 @@ local function open_review_float(review_hunks, all_hunk_count, project_root)
     else
       local q = (hunk.triage and hunk.triage.question)
         or "Review this staged C# hunk: what edge case, null input, or exception path could break?"
-      table.insert(lines, "## Socratic Hunk Check (" .. (hunk.triage and hunk.triage.source or "tier2") .. ")")
+      table.insert(lines, "## Socratic Hunk Check (" .. (hunk.triage and hunk.triage.source or "heuristic") .. ")")
       table.insert(lines, "")
       table.insert(lines, q)
     end
@@ -526,7 +456,7 @@ local function open_review_float(review_hunks, all_hunk_count, project_root)
             hunk.hint_level = math.min(3, (hunk.hint_level or 1) + 1)
             render()
           else
-            render("_No deeper static rule hint for this heuristic/Laya hunk. Press `[s]` to queue Study Studio handoff._")
+            render("_No deeper static rule hint for this heuristic hunk. Press `[s]` to queue Study Studio handoff._")
           end
         end,
       },
