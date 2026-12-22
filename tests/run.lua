@@ -51,6 +51,11 @@ local SUITES = {
     module = "suites.profiles",
     desc = "P04: version profile selection, isolated root/lockfile, compat spec graph, no-download fallback, VeryLazy handoff, offline health",
   },
+  {
+    name = "evidence",
+    module = "suites.evidence",
+    desc = "P05: opaque episode IDs, immutable first attempts, explicit skips, observed checks, monotone assistance, separate terminal states, historical reads",
+  },
 }
 
 local function suite_index()

@@ -176,6 +176,159 @@ local ALLOWED_BLIND_SPOT_IDS = {
   ["null-vs-bounds"] = true,
 }
 
+local STUDY_REFUSAL_MSG =
+  "Study-lab guard active (SOUL.md): full code solutions are disabled in study mode. Use [d] for the official Microsoft Learn doc, run <leader>md for staged diff review, or run :CoachMode work if this is non-study code."
+
+local ALLOWED_PRACTICE_ORIGINS = {
+  save = true,
+  manual = true,
+  review = true,
+  test = true,
+  mentor = true,
+  docs = true,
+  ai = true,
+}
+
+local ALLOWED_ATTEMPT_STATES = {
+  none = true,
+  before_help = true,
+  after_help = true,
+  skipped = true,
+}
+
+local ASSISTANCE_RANK = {
+  unobserved = 0,
+  unknown = 1,
+  hint = 2,
+  assisted = 3,
+}
+
+local ALLOWED_ASSISTANCE_LEVELS = {
+  unobserved = true,
+  unknown = true,
+  hint = true,
+  assisted = true,
+}
+
+local ALLOWED_CHECK_KINDS = {
+  none = true,
+  test = true,
+  debugger = true,
+  docs = true,
+  self_report = true,
+}
+
+local ALLOWED_CHECK_RESULTS = {
+  not_run = true,
+  matched = true,
+  contradicted = true,
+  unknown = true,
+}
+
+local ALLOWED_EXECUTION_STATES = {
+  not_run = true,
+  passed = true,
+  failed = true,
+  error = true,
+  unknown = true,
+}
+
+local ALLOWED_TERMINAL_STATES = {
+  open = true,
+  cleared = true,
+  dismissed_fp = true,
+  dismissed_known = true,
+  closed_practice = true,
+  expired = true,
+  unloaded = true,
+  unknown = true,
+}
+
+local ALLOWED_V1_OUTCOMES = {
+  open = true,
+  resolved_guided = true,
+  needed_answer = true,
+  dismissed_fp = true,
+  dismissed_known = true,
+  dismissed = true,
+  pending_handoff = true,
+  flagged = true,
+  clean = true,
+}
+
+local ALLOWED_TOPIC_IDS = {
+  ["gc-non-determinism"] = true,
+  ["jit-bounds-check"] = true,
+  ["ref-by-value"] = true,
+  ["type-sizes"] = true,
+  ["class-vs-struct"] = true,
+  ["new-vs-override"] = true,
+  ["verify-not-guess"] = true,
+  ["null-vs-bounds"] = true,
+  ["resource-ownership"] = true,
+  ["disposal"] = true,
+  ["async-void"] = true,
+  ["sync-over-async"] = true,
+  ["cancellation-token"] = true,
+  ["task-observation"] = true,
+  ["exception-handling"] = true,
+  ["rethrow-stack"] = true,
+  ["nullability"] = true,
+  ["mutable-struct"] = true,
+  ["linq-enumeration"] = true,
+  ["linq-performance"] = true,
+  ["complexity"] = true,
+  ["naming"] = true,
+  ["runtime-bounds"] = true,
+  ["copies-and-identity"] = true,
+  ["dispatch"] = true,
+  ["general"] = true,
+}
+
+local RULE_DEFAULT_TOPICS = {
+  CA2000 = "gc-non-determinism",
+  IDE0063 = "gc-non-determinism",
+  CA1001 = "resource-ownership",
+  CA1063 = "resource-ownership",
+  VSTHRD100 = "async-void",
+  RCS1229 = "async-void",
+  CA1849 = "sync-over-async",
+  VSTHRD002 = "sync-over-async",
+  CA2016 = "cancellation-token",
+  CS4014 = "task-observation",
+  CA1031 = "exception-handling",
+  RCS1075 = "exception-handling",
+  CA2200 = "rethrow-stack",
+  CS8600 = "nullability",
+  CS8601 = "nullability",
+  CS8602 = "nullability",
+  CS8603 = "nullability",
+  CS8604 = "nullability",
+  COACH_NULL_FORGIVING = "nullability",
+  CS0108 = "new-vs-override",
+  CS0114 = "new-vs-override",
+  COACH_MUTABLE_STRUCT = "class-vs-struct",
+  CA1826 = "linq-performance",
+  CA1827 = "linq-performance",
+  CA1860 = "linq-performance",
+  CA1851 = "linq-enumeration",
+  CA1502 = "complexity",
+  CA1505 = "complexity",
+  IDE1006 = "naming",
+  CA1707 = "naming",
+}
+
+local ALLOWED_UNIT_IDS = {}
+for i = 1, 10 do
+  ALLOWED_UNIT_IDS[string.format("w%02d", i)] = true
+end
+for i = 1, 9 do
+  ALLOWED_UNIT_IDS[string.format("i%02d", i)] = true
+end
+for i = 1, 8 do
+  ALLOWED_UNIT_IDS[string.format("d%02d", i)] = true
+end
+
 -- Canonical public catalog concept labels (lowercased lookup key -> { symbol, book, chapter, label }).
 -- ONLY these exact static labels (plus allowlisted rule IDs) may be persisted or exported as concept.symbol.
 local CATALOG_CONCEPTS = {
@@ -439,11 +592,14 @@ local state = {
   employer_roots = {}, -- list of raw configured blocked paths
   trusted_ai_bases = {}, -- [normalized_base] = true
   root_mode_overrides = {}, -- [canonical_root] = "study" | "work"
+  session_mode_override = nil, -- fallback override only when no root is active; never grants transport/export
   plane_mode_override = nil, -- boolean | nil (falls back to COACH_PLANE_MODE)
   pending_paths = {}, -- [normalized_path] = true (unresolved async realpath)
   realpath_cache = {}, -- [normalized_path] = canonical_path
   installation_id_cache = nil,
   installation_id_dir = nil,
+  session_id = nil,
+  id_seq = 0,
 }
 
 local function bump_version()
@@ -638,6 +794,46 @@ function M.installation_id(data_dir)
   state.installation_id_cache = id
   state.installation_id_dir = dir
   return id
+end
+
+--- Per-process random session token (never hostname, never timestamp).
+function M.session_id()
+  if not state.session_id then
+    state.session_id = random_hex(3)
+  end
+  return state.session_id
+end
+
+--- Short opaque 6-hex prefix from the installation ID (e.g. "92d6f8").
+function M.install_short_id(data_dir)
+  local full = M.installation_id(data_dir)
+  local hex = full:match("^nvim%-([0-9a-f]+)$") or "000000"
+  return hex:sub(1, 6)
+end
+
+--- Generate an opaque episode ID: "<install_hex6>-<session_hex6>-<seq>".
+--- Contains zero file paths, rule IDs, symbols, line numbers, hostnames, or timestamps.
+function M.new_episode_id(seq, data_dir)
+  local n = tonumber(seq)
+  if not n or n < 1 then
+    state.id_seq = state.id_seq + 1
+    n = state.id_seq
+  else
+    n = math.floor(n)
+  end
+  return string.format("%s-%s-%d", M.install_short_id(data_dir), M.session_id(), n)
+end
+
+--- Generate an opaque event ID: "<install_hex6>-<session_hex6>-e<seq>".
+function M.new_event_id(seq, data_dir)
+  local n = tonumber(seq)
+  if not n or n < 1 then
+    state.id_seq = state.id_seq + 1
+    n = state.id_seq
+  else
+    n = math.floor(n)
+  end
+  return string.format("%s-%s-e%d", M.install_short_id(data_dir), M.session_id(), n)
 end
 
 -- ==================== PATH NORMALIZATION & CANONICALIZATION ====================
@@ -1023,11 +1219,32 @@ function M.reset()
   state.employer_roots = {}
   state.trusted_ai_bases = {}
   state.root_mode_overrides = {}
+  state.session_mode_override = nil
   state.plane_mode_override = nil
   state.pending_paths = {}
   state.realpath_cache = {}
   state.installation_id_cache = nil
   state.installation_id_dir = nil
+  state.session_id = nil
+  state.id_seq = 0
+end
+
+function M.set_session_mode_override(mode)
+  if mode == nil or mode == "auto" then
+    state.session_mode_override = nil
+    bump_version()
+    return true, nil
+  end
+  if mode ~= "study" and mode ~= "work" then
+    return false, "Mode must be 'study', 'work', or 'auto'"
+  end
+  state.session_mode_override = mode
+  bump_version()
+  return true, nil
+end
+
+function M.get_session_mode_override()
+  return state.session_mode_override
 end
 
 local function dir_exists_marker(dir, markers)
@@ -1212,6 +1429,279 @@ function M.classify_origin(opts)
     canonical_root = personal_match,
     reason = nil,
   }
+end
+
+--- Resolve effective coach mode ("study" | "work") for a buffer/path/root without
+--- relying on any sticky global detected_mode.
+--- NOTE: A session/local mode override NEVER grants AI/network/export permission on
+--- unknown/employer roots (those gates check classify_origin().root_class == "personal").
+function M.resolve_mode(opts)
+  opts = opts or {}
+  if type(opts) == "number" then
+    opts = { bufnr = opts }
+  end
+
+  -- Explicit per-call study tightening always wins.
+  if opts.mode == "study" then
+    return "study"
+  end
+
+  local raw_path = opts.path or opts.project_root
+  local bufnr = opts.bufnr
+  if (not raw_path or raw_path == "") and type(bufnr) == "number" then
+    raw_path = resolve_buf_path(bufnr)
+  end
+  if (not raw_path or raw_path == "") and bufnr == nil and vim and vim.api then
+    local cur = vim.api.nvim_get_current_buf()
+    local name = vim.api.nvim_buf_get_name(cur)
+    if name ~= "" then
+      bufnr = cur
+      raw_path = name
+    end
+  end
+
+  local cls = M.classify_origin({
+    bufnr = bufnr,
+    path = raw_path,
+    mode = opts.mode,
+    study_markers = opts.study_markers,
+  })
+
+  -- If the path is inside a configured personal root, classify_origin already resolved
+  -- study markers and per-root overrides authoritatively.
+  if cls.root_class == "personal" then
+    if not opts.ignore_session_override and state.session_mode_override == "study" then
+      return "study"
+    end
+    if not opts.ignore_session_override and state.session_mode_override == "work" and not state.root_mode_overrides[cls.canonical_root] then
+      -- Only honor session-level work override when no root override contradicts it and no study marker exists.
+      if not has_study_marker(cls.canonical_path, cls.canonical_root, opts.study_markers) then
+        return "work"
+      end
+    end
+    return cls.mode
+  end
+
+  -- Employer roots always stay in study mode.
+  if cls.root_class == "employer" then
+    return "study"
+  end
+
+  -- Check study markers on unknown paths too (e.g., fixture study roots).
+  if cls.canonical_path and has_study_marker(cls.canonical_path, nil, opts.study_markers) then
+    return "study"
+  end
+
+  -- Per-root override on an explicit canonical_path if set directly (e.g. via set_root_mode_override).
+  if cls.canonical_path then
+    local direct_override = state.root_mode_overrides[cls.canonical_path]
+    if direct_override == "study" or direct_override == "work" then
+      return direct_override
+    end
+  end
+
+  if not opts.ignore_session_override and (state.session_mode_override == "study" or state.session_mode_override == "work") then
+    return state.session_mode_override
+  end
+
+  if opts.mode == "work" then
+    return "work"
+  end
+
+  -- Unknown/unresolved C# roots default to study.
+  return "study"
+end
+
+-- ==================== ASSISTANCE & DISCLOSURE POLICY (P05) ====================
+
+M.ASSISTANCE_RANK = ASSISTANCE_RANK
+M.STUDY_REFUSAL_MSG = STUDY_REFUSAL_MSG
+
+--- Monotonic join of two assistance states (unobserved < unknown < hint < assisted).
+--- Never lowers assistance.
+function M.max_assistance(a, b)
+  local ra = ASSISTANCE_RANK[a]
+  local rb = ASSISTANCE_RANK[b]
+  if ra == nil and rb == nil then
+    return "unobserved"
+  end
+  if ra == nil then
+    return b
+  end
+  if rb == nil then
+    return a
+  end
+  return (rb > ra) and b or a
+end
+
+--- Map a disclosure/event kind to its minimum assistance floor.
+function M.assistance_for_disclosure(kind, opts)
+  opts = opts or {}
+  if kind == "l0" or kind == "surface" or kind == "unassisted_l1" then
+    return "unobserved"
+  end
+  if kind == "cued_l1" or kind == "diagnostic_l1" then
+    return "hint"
+  end
+  if kind == "l1" then
+    return opts.cued and "hint" or "unobserved"
+  end
+  if
+    kind == "l2"
+    or kind == "l3"
+    or kind == "l4"
+    or kind == "l5"
+    or kind == "docs"
+    or kind == "passage"
+    or kind == "code_action_fix"
+    or kind == "supplied_solution"
+    or kind == "bypass"
+  then
+    return "assisted"
+  end
+  if kind == "record_lost" or kind == "pending_write" then
+    return "unknown"
+  end
+  return "unknown"
+end
+
+--- Neovim practice traces NEVER confer independent Prove credit (Studio owns Prove).
+function M.independent_credit_allowed()
+  return false
+end
+
+--- Centralized disclosure authorization for L0..L5, docs, passages, bypasses, and cache hits.
+function M.authorize_disclosure(ep, target_level, opts)
+  opts = opts or {}
+  if type(ep) ~= "table" then
+    return {
+      allowed = false,
+      status = "invalid_episode",
+      reason = "invalid_episode",
+      message = "Episode table required",
+    }
+  end
+
+  local lvl = tonumber(target_level)
+  if not lvl or math.floor(lvl) ~= lvl or lvl < 0 or lvl > 5 then
+    return {
+      allowed = false,
+      status = "invalid_level",
+      reason = "invalid_level",
+      message = "Target level must be 0..5",
+    }
+  end
+
+  if opts.origin ~= nil then
+    local ok_o, oerr = M.verify_origin(opts.origin, { check_tick = opts.check_tick })
+    if not ok_o then
+      return {
+        allowed = false,
+        status = "origin_drift",
+        reason = oerr or "origin_drift",
+        message = "Disclosure cancelled due to origin/policy drift (" .. tostring(oerr) .. ").",
+      }
+    end
+  end
+
+  local mode = opts.mode
+  if mode ~= "study" and mode ~= "work" then
+    if type(opts.origin) == "table" and (opts.origin.mode == "study" or opts.origin.mode == "work") then
+      mode = opts.origin.mode
+    elseif ep.mode == "study" or ep.mode == "work" then
+      mode = ep.mode
+    else
+      mode = M.resolve_mode({ bufnr = ep.bufnr, path = ep.project_root })
+    end
+  end
+
+  -- Study mode enforcement (even on cache hit).
+  if mode == "study" then
+    if opts.bypass == true or lvl >= 5 then
+      return {
+        allowed = false,
+        status = "refused_study_mode",
+        reason = "refused_study_mode",
+        mode = mode,
+        message = STUDY_REFUSAL_MSG,
+      }
+    end
+    if lvl == 4 then
+      local rule = opts.rule
+      if not rule then
+        local ok_r, rules_mod = pcall(require, "coach.rules")
+        if ok_r and rules_mod and rules_mod.get then
+          rule = rules_mod.get(ep.rule_id)
+        end
+      end
+      if not (rule and rule.allow_skeleton == true) then
+        return {
+          allowed = false,
+          status = "refused_study_mode",
+          reason = "refused_study_mode",
+          mode = mode,
+          message = STUDY_REFUSAL_MSG,
+        }
+      end
+    end
+  end
+
+  -- L4 requires a committed attempt or explicit skip when attempt gate is enforced.
+  if lvl == 4 and opts.enforce_attempt_gate == true then
+    local has_attempt = ep.first_attempt ~= nil or (ep.attempt_count or ep.attempts or 0) > 0
+    local has_skip = ep.skipped == true or ep.attempt_state == "skipped"
+    if not has_attempt and not has_skip then
+      return {
+        allowed = false,
+        status = "requires_attempt_or_skip",
+        reason = "requires_attempt_or_skip",
+        mode = mode,
+        message = "Commit a prediction or explicitly skip before requesting an L4 sketch.",
+      }
+    end
+  end
+
+  -- L5 / bypass requires affirmative confirmation (even on cache hit) when enforced.
+  if (lvl == 5 or opts.bypass == true) and opts.require_confirmation == true and opts.confirmed ~= true then
+    return {
+      allowed = false,
+      status = "requires_confirmation",
+      reason = "requires_confirmation",
+      mode = mode,
+      message = "L5 worked answer / direct escape requires affirmative confirmation (even on cache hit).",
+    }
+  end
+
+  return {
+    allowed = true,
+    status = "allowed",
+    reason = nil,
+    mode = mode,
+    level = lvl,
+    message = nil,
+  }
+end
+
+function M.is_valid_topic_id(tid)
+  return type(tid) == "string" and ALLOWED_TOPIC_IDS[tid] == true
+end
+
+function M.is_valid_unit_id(uid)
+  return type(uid) == "string" and ALLOWED_UNIT_IDS[uid] == true
+end
+
+function M.topic_id_for_rule(rule_id, rule)
+  if type(rule) == "table" and type(rule.blind_spot_tags) == "table" then
+    for _, tag in ipairs(rule.blind_spot_tags) do
+      if ALLOWED_TOPIC_IDS[tag] then
+        return tag
+      end
+    end
+  end
+  if type(rule_id) == "string" and RULE_DEFAULT_TOPICS[rule_id] then
+    return RULE_DEFAULT_TOPICS[rule_id]
+  end
+  return "general"
 end
 
 --- Capture origin snapshot BEFORE any async lookup (LSP hover, definition, HTTP, etc.).
@@ -1938,6 +2428,150 @@ local function validate_curriculum_ref(ref, strict)
   return true, { book = ref.book, chapter = ref.chapter }
 end
 
+local ALLOWED_PRACTICE_FIELDS = {
+  episode_id = true,
+  seq = true,
+  topic_id = true,
+  unit_id = true,
+  origin = true,
+  attempt = true,
+  assistance = true,
+  check = true,
+  result = true,
+  execution = true,
+  terminal_state = true,
+  first_attempt_verdict = true,
+  first_attempt_before_help = true,
+  first_attempt_has_prediction = true,
+  first_attempt_has_mechanism = true,
+  bypass_confirmed = true,
+  answer_disclosed = true,
+  legacy = true,
+}
+
+--- Strict validation of the additive `practice` sub-object on event records.
+--- Rejects any unknown field, free text, code, or non-allowlisted enum value.
+function M.validate_practice_object(p)
+  if p == nil then
+    return true, nil, nil
+  end
+  if type(p) ~= "table" then
+    return false, "invalid_practice_object", nil
+  end
+  for k, _ in pairs(p) do
+    if not ALLOWED_PRACTICE_FIELDS[k] then
+      return false, "forbidden_practice_field:" .. tostring(k), nil
+    end
+  end
+  if not is_safe_opaque_id(p.episode_id) then
+    return false, "invalid_practice_episode_id", nil
+  end
+  if p.seq ~= nil and not is_int_in_range(p.seq, 0, 1000000) then
+    return false, "invalid_practice_seq", nil
+  end
+  if p.topic_id ~= nil and not ALLOWED_TOPIC_IDS[p.topic_id] then
+    return false, "invalid_practice_topic_id", nil
+  end
+  if p.unit_id ~= nil and not ALLOWED_UNIT_IDS[p.unit_id] then
+    return false, "invalid_practice_unit_id", nil
+  end
+  if p.origin ~= nil and not ALLOWED_PRACTICE_ORIGINS[p.origin] then
+    return false, "invalid_practice_origin", nil
+  end
+  if p.attempt ~= nil and not ALLOWED_ATTEMPT_STATES[p.attempt] then
+    return false, "invalid_practice_attempt", nil
+  end
+  if p.assistance ~= nil and not ALLOWED_ASSISTANCE_LEVELS[p.assistance] then
+    return false, "invalid_practice_assistance", nil
+  end
+  if p.check ~= nil and not ALLOWED_CHECK_KINDS[p.check] then
+    return false, "invalid_practice_check", nil
+  end
+  if p.result ~= nil and not ALLOWED_CHECK_RESULTS[p.result] then
+    return false, "invalid_practice_result", nil
+  end
+  if p.execution ~= nil and not ALLOWED_EXECUTION_STATES[p.execution] then
+    return false, "invalid_practice_execution", nil
+  end
+  if p.terminal_state ~= nil and not ALLOWED_TERMINAL_STATES[p.terminal_state] then
+    return false, "invalid_practice_terminal_state", nil
+  end
+  if p.first_attempt_verdict ~= nil and not ALLOWED_CHECK_RESULTS[p.first_attempt_verdict] then
+    return false, "invalid_practice_first_attempt_verdict", nil
+  end
+  for _, bkey in ipairs({
+    "first_attempt_before_help",
+    "first_attempt_has_prediction",
+    "first_attempt_has_mechanism",
+    "bypass_confirmed",
+    "answer_disclosed",
+    "legacy",
+  }) do
+    if p[bkey] ~= nil and type(p[bkey]) ~= "boolean" then
+      return false, "invalid_practice_bool:" .. bkey, nil
+    end
+  end
+
+  local clean = {}
+  for k, v in pairs(p) do
+    clean[k] = v
+  end
+  return true, nil, clean
+end
+
+--- Build-time sanitizer for `practice` sub-objects: strips unknown keys & non-allowlisted values.
+function M.sanitize_practice_object(p)
+  if type(p) ~= "table" then
+    return nil
+  end
+  if not is_safe_opaque_id(p.episode_id) then
+    return nil
+  end
+  local check_val = p.check
+  if check_val == "self-report" then
+    check_val = "self_report"
+  end
+  local out = {
+    episode_id = p.episode_id,
+    seq = is_int_in_range(p.seq, 0, 1000000) and p.seq or 0,
+    topic_id = ALLOWED_TOPIC_IDS[p.topic_id] and p.topic_id or "general",
+    origin = ALLOWED_PRACTICE_ORIGINS[p.origin] and p.origin or "manual",
+    attempt = ALLOWED_ATTEMPT_STATES[p.attempt] and p.attempt or "none",
+    assistance = ALLOWED_ASSISTANCE_LEVELS[p.assistance] and p.assistance or "unobserved",
+    check = ALLOWED_CHECK_KINDS[check_val] and check_val or "none",
+    result = ALLOWED_CHECK_RESULTS[p.result] and p.result or "not_run",
+    terminal_state = ALLOWED_TERMINAL_STATES[p.terminal_state] and p.terminal_state or "open",
+  }
+  if ALLOWED_UNIT_IDS[p.unit_id] then
+    out.unit_id = p.unit_id
+  end
+  if ALLOWED_EXECUTION_STATES[p.execution] then
+    out.execution = p.execution
+  end
+  if ALLOWED_CHECK_RESULTS[p.first_attempt_verdict] then
+    out.first_attempt_verdict = p.first_attempt_verdict
+  end
+  if p.first_attempt_before_help ~= nil then
+    out.first_attempt_before_help = p.first_attempt_before_help == true
+  end
+  if p.first_attempt_has_prediction ~= nil then
+    out.first_attempt_has_prediction = p.first_attempt_has_prediction == true
+  end
+  if p.first_attempt_has_mechanism ~= nil then
+    out.first_attempt_has_mechanism = p.first_attempt_has_mechanism == true
+  end
+  if p.bypass_confirmed ~= nil then
+    out.bypass_confirmed = p.bypass_confirmed == true
+  end
+  if p.answer_disclosed ~= nil then
+    out.answer_disclosed = p.answer_disclosed == true
+  end
+  if p.legacy ~= nil then
+    out.legacy = p.legacy == true
+  end
+  return out
+end
+
 local ALLOWED_EVENT_FIELDS = {
   schema_version = true,
   event_id = true,
@@ -1964,6 +2598,7 @@ local ALLOWED_EVENT_FIELDS = {
   finding_count = true,
   failure_streak = true,
   unlocked = true,
+  practice = true,
 }
 
 --- Strict validation of an event record (for export/quarantine). Any unknown key, nested free text,
@@ -2012,6 +2647,10 @@ function M.validate_event_record(rec)
   if not ok_ref then
     return false, clean_ref, nil
   end
+  local ok_pr, pr_err, clean_pr = M.validate_practice_object(rec.practice)
+  if not ok_pr then
+    return false, pr_err, nil
+  end
   if not is_int_in_range(rec.level, 0, 5) then
     return false, "invalid_level", nil
   end
@@ -2039,6 +2678,8 @@ function M.validate_event_record(rec)
   for k, v in pairs(rec) do
     if k == "curriculum_ref" then
       clean.curriculum_ref = clean_ref
+    elseif k == "practice" then
+      clean.practice = clean_pr
     else
       clean[k] = v
     end
@@ -2046,8 +2687,36 @@ function M.validate_event_record(rec)
   return true, nil, clean
 end
 
+--- Project a validated event for Studio export based on advertised server capabilities.
+--- Strips `practice` and non-v1 outcome values when the server does not advertise `practice_v1`.
+function M.project_event_v1(rec, capabilities)
+  local ok, err, clean = M.validate_event_record(rec)
+  if not ok then
+    return false, err, nil
+  end
+
+  local has_practice_v1 = false
+  if type(capabilities) == "table" then
+    for _, c in ipairs(capabilities) do
+      if c == "practice_v1" then
+        has_practice_v1 = true
+        break
+      end
+    end
+  end
+
+  if not has_practice_v1 then
+    clean.practice = nil
+    if clean.outcome ~= nil and not ALLOWED_V1_OUTCOMES[clean.outcome] then
+      clean.outcome = "open"
+    end
+  end
+
+  return true, nil, clean
+end
+
 --- Build-time sanitizer for new local ledger records: coerces/strips unknown fields & free text
---- so zero canaries can ever land in new records on disk.
+--- so zero canaries can ever land in new records on disk. Never emits new `resolved_self` claims.
 function M.sanitize_new_event(fields, defaults)
   fields = fields or {}
   defaults = defaults or {}
@@ -2065,15 +2734,24 @@ function M.sanitize_new_event(fields, defaults)
   local ts = is_iso_utc(fields.ts) and fields.ts or defaults.ts
   local host = ALLOWED_HOSTS[fields.host] and fields.host or defaults.host
   local project_hash = is_hex_hash(fields.project_hash) and fields.project_hash or defaults.project_hash
-  local mode = ALLOWED_MODES[fields.mode] and fields.mode or "work"
-  local event_type = ALLOWED_EVENT_TYPES[fields.event_type] and fields.event_type or "nudge_shown"
+  local mode = ALLOWED_MODES[fields.mode] and fields.mode or "study"
+  local raw_et = fields.event_type
+  -- Never emit new `resolved_self` claims (Strategy §6).
+  if raw_et == "resolved_self" then
+    raw_et = "episode_resolved"
+  end
+  local event_type = ALLOWED_EVENT_TYPES[raw_et] and raw_et or "nudge_shown"
   local rule_id = M.is_valid_rule_id(fields.rule_id) and fields.rule_id or "UNKNOWN"
   local habit_category = ALLOWED_HABITS[fields.habit_category] and fields.habit_category or "general"
   local level = tonumber(fields.level) or 0
   level = math.max(0, math.min(5, math.floor(level)))
   local max_level = tonumber(fields.max_level_viewed) or level
-  max_level = math.max(0, math.min(5, math.floor(max_level)))
-  local outcome = ALLOWED_OUTCOMES[fields.outcome] and fields.outcome or nil
+  max_level = math.max(level, math.max(0, math.min(5, math.floor(max_level))))
+  local raw_outcome = fields.outcome
+  if raw_outcome == "resolved_self" then
+    raw_outcome = "open"
+  end
+  local outcome = ALLOWED_OUTCOMES[raw_outcome] and raw_outcome or nil
   local llm_tier = ALLOWED_LLM_TIERS[fields.llm_tier] and fields.llm_tier or "none"
 
   local rec = {
@@ -2097,6 +2775,12 @@ function M.sanitize_new_event(fields, defaults)
     llm_tier = llm_tier,
     cost_usd = (is_finite_number(fields.cost_usd) and fields.cost_usd >= 0) and fields.cost_usd or 0.0,
   }
+  if fields.practice ~= nil then
+    local clean_pr = M.sanitize_practice_object(fields.practice)
+    if clean_pr then
+      rec.practice = clean_pr
+    end
+  end
   if is_finite_number(fields.time_to_fix_sec) and fields.time_to_fix_sec >= 0 then
     rec.time_to_fix_sec = fields.time_to_fix_sec
   end

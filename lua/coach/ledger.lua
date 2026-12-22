@@ -1,35 +1,47 @@
 -- coach/ledger.lua
 -- Append-only JSONL event ledger at stdpath("data")/coach/events.jsonl.
--- Strictly metadata-only: rule id, level, mode, hashed repo id, timestamps, outcome.
--- ZERO source code, ZERO code snippets, ZERO file paths beyond a hash.
+-- Strictly metadata-only: opaque IDs, rule/topic/unit IDs, level, mode, hashed repo id,
+-- timestamps, attempt/assistance/check/terminal-state practice facts.
+-- ZERO source code, ZERO code snippets, ZERO file paths beyond a salted hash.
 -- Features:
---   * 10 MB rotation (keeps .1 and .2 archives)
+--   * Opaque session-randomized event IDs via coach.policy
+--   * Strict validation via coach.policy before append (never emits new `resolved_self`)
+--   * Preserves historical v3 reads (labels legacy records cleanly)
+--   * Out-of-order episode folding by (episode_id, seq) with monotonic maximum assistance
 --   * Non-blocking vim.uv fs writes with safe fallback for headless/stubbed tests
---   * Rolling 7-day & 30-day per-rule summaries, self-solve rate, and queue lag metrics
 
 local M = {}
 
 local policy = require("coach.policy")
 
 local MAX_BYTES = 10 * 1024 * 1024 -- 10 MB
-local SCHEMA_VERSION = 1
 
 M.VALID_EVENT_TYPES = {
   nudge_shown = true,
   hint_shown = true,
-  hint_escalated = true, -- Phase 2 compatibility
+  hint_escalated = true, -- historical legacy read compatibility
   answer_viewed = true,
   self_explanation = true,
-  resolved_self = true,
+  resolved_self = true, -- historical legacy read compatibility ONLY (never emitted on new records)
   resolved_guided = true,
-  episode_resolved = true, -- Phase 2 compatibility
+  episode_resolved = true,
   dismissed_fp = true,
-  episode_dismissed = true, -- Phase 2 compatibility
+  episode_dismissed = true,
   concept_captured = true,
   diff_review = true,
   test_failure = true,
   bypassed_ladder = true,
   budget_blocked = true,
+}
+
+local TERMINAL_STATES = {
+  cleared = true,
+  dismissed_fp = true,
+  dismissed_known = true,
+  closed_practice = true,
+  expired = true,
+  unloaded = true,
+  unknown = true,
 }
 
 local state = {
@@ -72,9 +84,7 @@ end
 
 local function make_event_id()
   state.seq = state.seq + 1
-  local now = os.time()
-  local rand = math.random(100000, 999999)
-  return string.format("ev-%d-%d-%d", now, state.seq, rand)
+  return policy.new_event_id(state.seq, M.get_dir())
 end
 
 local function host_tag()
@@ -130,17 +140,8 @@ local function rotate_if_needed(path)
   pcall(uv.fs_rename, path, p1)
 end
 
-local function sanitize_curriculum_ref(ref)
-  if type(ref) ~= "table" then
-    return nil
-  end
-  return {
-    book = tonumber(ref.book),
-    chapter = tonumber(ref.chapter),
-  }
-end
-
 --- Build a strictly metadata-only EventRecord (zero code, zero snippets, zero paths, zero nested free text).
+--- Never emits new `resolved_self` claims.
 function M.build_record(fields)
   fields = fields or {}
   local defaults = {
@@ -153,9 +154,23 @@ function M.build_record(fields)
   return policy.sanitize_new_event(fields, defaults)
 end
 
+--- Project an event record for Studio export according to advertised capabilities.
+function M.project_for_export(rec, capabilities)
+  return policy.project_event_v1(rec, capabilities)
+end
+
 --- Append an event asynchronously via vim.uv (falls back gracefully if uv unavailable).
+--- Calls cb(ok, err) on completion so callers can mark lost/failed writes as `unknown`.
 function M.record(fields, cb)
   local rec = M.build_record(fields)
+  local ok_val, val_err = policy.validate_event_record(rec)
+  if not ok_val then
+    if cb then
+      cb(false, val_err or "validation_failed")
+    end
+    return rec
+  end
+
   local ok_enc, line = json_encode(rec)
   if not ok_enc then
     if cb then
@@ -210,8 +225,26 @@ function M.record(fields, cb)
   return rec
 end
 
---- Read all events from disk (up to limit tail if specified).
-function M.read_events(limit)
+--- Identify historical pre-v4 / legacy records (including legacy `resolved_self` or missing `practice`).
+function M.is_legacy_event(ev)
+  if type(ev) ~= "table" then
+    return false
+  end
+  if ev.event_type == "resolved_self" or ev.outcome == "resolved_self" or ev.event_type == "hint_escalated" then
+    return true
+  end
+  if type(ev.practice) ~= "table" then
+    return true
+  end
+  if ev.practice.legacy == true then
+    return true
+  end
+  return false
+end
+
+--- Read all events from disk (up to limit tail if specified), preserving historical reads.
+function M.read_events(limit, opts)
+  opts = opts or {}
   local path = M.get_path()
   local f = io.open(path, "r")
   if not f then
@@ -222,6 +255,9 @@ function M.read_events(limit)
     if line ~= "" then
       local ok, obj = json_decode(line)
       if ok and type(obj) == "table" then
+        if opts.annotate_legacy then
+          obj.legacy = M.is_legacy_event(obj)
+        end
         table.insert(events, obj)
       end
     end
@@ -258,7 +294,185 @@ local function parse_ts_epoch(ev)
   return 0
 end
 
+local function infer_event_assistance(ev)
+  local pr = type(ev.practice) == "table" and ev.practice or nil
+  local a = pr and pr.assistance or "unobserved"
+  if ev.bypassed_ladder or ev.event_type == "bypassed_ladder" or ev.event_type == "answer_viewed" then
+    a = policy.max_assistance(a, "assisted")
+  end
+  local ml = math.max(tonumber(ev.level) or 0, tonumber(ev.max_level_viewed) or 0)
+  if ml >= 2 then
+    a = policy.max_assistance(a, "assisted")
+  end
+  return a
+end
+
+--- Fold out-of-order events by (episode_id, seq) with monotonic maximum assistance,
+--- immutable first attempts, separate terminal states, and zero independent credit.
+--- Legacy events without `practice.episode_id` are returned separately under `legacy_events`.
+function M.fold_episodes(events)
+  local seen_ids = {}
+  local grouped = {}
+  local legacy_events = {}
+
+  for idx, ev in ipairs(events or {}) do
+    if type(ev) == "table" then
+      local eid = ev.event_id
+      local is_dup = (type(eid) == "string" and eid ~= "" and seen_ids[eid] == true)
+      if not is_dup then
+        if type(eid) == "string" and eid ~= "" then
+          seen_ids[eid] = true
+        end
+        local pr = type(ev.practice) == "table" and ev.practice or nil
+        local ep_id = pr and pr.episode_id or nil
+        if type(ep_id) == "string" and ep_id ~= "" then
+          grouped[ep_id] = grouped[ep_id] or {}
+          table.insert(grouped[ep_id], { ev = ev, idx = idx, ts = parse_ts_epoch(ev) })
+        else
+          local copy = {}
+          for k, v in pairs(ev) do
+            copy[k] = v
+          end
+          copy.legacy = true
+          table.insert(legacy_events, copy)
+        end
+      end
+    end
+  end
+
+  local episodes = {}
+  for ep_id, items in pairs(grouped) do
+    table.sort(items, function(a, b)
+      local sa = (a.ev.practice and tonumber(a.ev.practice.seq)) or 0
+      local sb = (b.ev.practice and tonumber(b.ev.practice.seq)) or 0
+      if sa ~= sb then
+        return sa < sb
+      end
+      if a.ts ~= b.ts then
+        return a.ts < b.ts
+      end
+      local ida = tostring(a.ev.event_id or "")
+      local idb = tostring(b.ev.event_id or "")
+      if ida ~= idb then
+        return ida < idb
+      end
+      return a.idx < b.idx
+    end)
+
+    local acc = {
+      episode_id = ep_id,
+      rule_id = "UNKNOWN",
+      topic_id = "general",
+      unit_id = nil,
+      origin = "manual",
+      mode = "study",
+      view_level = 0,
+      max_level_viewed = 0,
+      assistance = "unobserved",
+      independent_credit = false, -- ALWAYS false in Neovim
+      attempt = "none",
+      first_attempt_before_help = nil,
+      first_attempt_verdict = nil,
+      first_attempt_has_prediction = nil,
+      first_attempt_has_mechanism = nil,
+      check = "none",
+      execution = "not_run",
+      result = "not_run",
+      bypass_confirmed = false,
+      answer_disclosed = false,
+      terminal_state = "open",
+      event_count = #items,
+      max_seq = 0,
+      last_ts = 0,
+    }
+
+    for _, item in ipairs(items) do
+      local ev = item.ev
+      local pr = ev.practice or {}
+      acc.rule_id = ev.rule_id or acc.rule_id
+      acc.mode = ev.mode or acc.mode
+      if pr.topic_id then
+        acc.topic_id = pr.topic_id
+      end
+      if pr.unit_id then
+        acc.unit_id = pr.unit_id
+      end
+      if pr.origin then
+        acc.origin = pr.origin
+      end
+
+      local seq = tonumber(pr.seq) or 0
+      if seq >= acc.max_seq then
+        acc.max_seq = seq
+        acc.view_level = tonumber(ev.level) or acc.view_level
+      end
+      if item.ts > acc.last_ts then
+        acc.last_ts = item.ts
+      end
+
+      -- Monotonic maximum level and assistance
+      local ml = math.max(tonumber(ev.level) or 0, tonumber(ev.max_level_viewed) or 0)
+      if ml > acc.max_level_viewed then
+        acc.max_level_viewed = ml
+      end
+      acc.assistance = policy.max_assistance(acc.assistance, infer_event_assistance(ev))
+      acc.independent_credit = false
+
+      -- Immutable first attempt preservation
+      if acc.attempt == "none" and pr.attempt and pr.attempt ~= "none" then
+        acc.attempt = pr.attempt
+      end
+      if acc.first_attempt_before_help == nil and pr.first_attempt_before_help ~= nil then
+        acc.first_attempt_before_help = pr.first_attempt_before_help == true
+      end
+      if acc.first_attempt_has_prediction == nil and pr.first_attempt_has_prediction ~= nil then
+        acc.first_attempt_has_prediction = pr.first_attempt_has_prediction == true
+      end
+      if acc.first_attempt_has_mechanism == nil and pr.first_attempt_has_mechanism ~= nil then
+        acc.first_attempt_has_mechanism = pr.first_attempt_has_mechanism == true
+      end
+      if
+        (acc.first_attempt_verdict == nil or acc.first_attempt_verdict == "not_run")
+        and (pr.first_attempt_verdict == "matched" or pr.first_attempt_verdict == "contradicted")
+      then
+        acc.first_attempt_verdict = pr.first_attempt_verdict
+      end
+
+      -- Checks & execution (kept strictly separate from prediction result)
+      if pr.check and pr.check ~= "none" then
+        acc.check = pr.check
+      end
+      if pr.execution and pr.execution ~= "not_run" and pr.check ~= "docs" then
+        acc.execution = pr.execution
+      end
+      if (acc.result == "not_run" or acc.result == "unknown") and (pr.result == "matched" or pr.result == "contradicted") then
+        acc.result = pr.result
+      end
+
+      if ev.bypassed_ladder or ev.event_type == "bypassed_ladder" or pr.bypass_confirmed then
+        acc.bypass_confirmed = true
+      end
+      if ev.event_type == "answer_viewed" or pr.answer_disclosed then
+        acc.answer_disclosed = true
+      end
+
+      -- Terminal state (once set, stays terminal)
+      if acc.terminal_state == "open" and pr.terminal_state and TERMINAL_STATES[pr.terminal_state] then
+        acc.terminal_state = pr.terminal_state
+      end
+    end
+
+    episodes[ep_id] = acc
+  end
+
+  return {
+    episodes = episodes,
+    legacy_events = legacy_events,
+  }
+end
+
 --- Compute rolling 7-day & 30-day per-rule statistics from events.jsonl.
+--- Preserves historical legacy reads (clearly labeled) and folds v4 practice episodes.
 function M.get_summary(force_refresh)
   if state.summary_cache and not force_refresh then
     return state.summary_cache
@@ -268,6 +482,7 @@ function M.get_summary(force_refresh)
   local cutoff_7d = now - (7 * 86400)
   local cutoff_30d = now - (30 * 86400)
   local events = M.read_events()
+  local folded = M.fold_episodes(events)
 
   local by_rule = {}
   local totals = {
@@ -276,9 +491,17 @@ function M.get_summary(force_refresh)
     nudges_30d = 0,
     hints_shown_7d = 0,
     answers_viewed_7d = 0,
-    resolved_self_7d = 0,
+    resolved_self_7d = 0, -- historical legacy records only
+    legacy_resolved_self_7d = 0,
+    legacy_events = #folded.legacy_events,
     resolved_guided_7d = 0,
     needed_answer_7d = 0,
+    cleared_7d = 0,
+    closed_practice_7d = 0,
+    unknown_terminal_7d = 0,
+    attempted_before_help_7d = 0,
+    assisted_episodes_7d = 0,
+    independent_credit_7d = 0, -- ALWAYS 0 in Neovim
     dismissed_fp_7d = 0,
     bypasses_7d = 0,
     concepts_7d = 0,
@@ -299,8 +522,10 @@ function M.get_summary(force_refresh)
         count_7d = 0,
         count_30d = 0,
         resolved_self = 0,
+        legacy_resolved_self = 0,
         resolved_guided = 0,
         needed_answer = 0,
+        cleared = 0,
         dismissed_fp = 0,
         dismissed_known = 0,
         last_seen = 0,
@@ -346,9 +571,13 @@ function M.get_summary(force_refresh)
       end
 
       local outcome = ev.outcome
+      local pr = type(ev.practice) == "table" and ev.practice or nil
       if outcome == "resolved_self" or et == "resolved_self" then
+        -- Historical legacy record only
         r.resolved_self = r.resolved_self + 1
+        r.legacy_resolved_self = r.legacy_resolved_self + 1
         totals.resolved_self_7d = totals.resolved_self_7d + 1
+        totals.legacy_resolved_self_7d = totals.legacy_resolved_self_7d + 1
       elseif outcome == "resolved_guided" or et == "resolved_guided" then
         r.resolved_guided = r.resolved_guided + 1
         totals.resolved_guided_7d = totals.resolved_guided_7d + 1
@@ -360,6 +589,28 @@ function M.get_summary(force_refresh)
         totals.dismissed_fp_7d = totals.dismissed_fp_7d + 1
       elseif outcome == "dismissed_known" then
         r.dismissed_known = r.dismissed_known + 1
+      end
+
+      if pr and et == "episode_resolved" then
+        if pr.terminal_state == "cleared" then
+          r.cleared = r.cleared + 1
+          totals.cleared_7d = totals.cleared_7d + 1
+        elseif pr.terminal_state == "closed_practice" then
+          totals.closed_practice_7d = totals.closed_practice_7d + 1
+        elseif pr.terminal_state == "unknown" or pr.terminal_state == "expired" or pr.terminal_state == "unloaded" then
+          totals.unknown_terminal_7d = totals.unknown_terminal_7d + 1
+        end
+      end
+    end
+  end
+
+  for _, ep in pairs(folded.episodes) do
+    if ep.last_ts >= cutoff_7d then
+      if ep.attempt == "before_help" then
+        totals.attempted_before_help_7d = totals.attempted_before_help_7d + 1
+      end
+      if ep.assistance == "assisted" then
+        totals.assisted_episodes_7d = totals.assisted_episodes_7d + 1
       end
     end
   end
@@ -389,6 +640,7 @@ function M.get_summary(force_refresh)
     totals = totals,
     by_rule = by_rule,
     ranked = ranked,
+    episodes = folded.episodes,
   }
   return state.summary_cache
 end
