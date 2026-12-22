@@ -12,6 +12,7 @@ local M = {}
 local ledger = require("coach.ledger")
 local ladder = require("coach.ladder")
 local policy = require("coach.policy")
+local ui_helpers = require("utils.ui-helpers")
 
 local LSP_TIMEOUT_MS = 800
 
@@ -495,7 +496,9 @@ local function finalize_capture(symbol, signature, def_info, opts)
   end
 
   local project_root = (auth.origin and auth.origin.canonical_root) or opts.project_root
-  local catalog = policy.resolve_catalog_symbol(symbol, signature)
+  local symbol_clean = type(symbol) == "string" and symbol:gsub("\r", "") or symbol
+  local sig_clean = type(signature) == "string" and signature:gsub("\r", "") or signature
+  local catalog = policy.resolve_catalog_symbol(symbol_clean, sig_clean)
   if not catalog and opts.rule_id then
     catalog = policy.resolve_catalog_symbol(opts.rule_id, nil)
   end
@@ -613,43 +616,47 @@ function M.capture_symbol(symbol, opts)
   return finalize_capture(symbol, opts.signature, opts.def_info, opts)
 end
 
---- Capture a rule from an active Socratic card (`[k]`).
+--- Capture a rule from an active Socratic card or staged review hunk (`[k]`) using the shared episode.
 function M.capture_rule(rule, ep)
   if not rule then
     return nil, "missing_rule"
   end
+  local bufnr = (ep and type(ep.bufnr) == "number" and ep.bufnr > 0 and vim.api.nvim_buf_is_valid(ep.bufnr))
+    and ep.bufnr
+    or nil
+  local path = (ep and (ep.project_root or ep.canonical_root)) or nil
+  local origin = (ep and type(ep.origin_snapshot) == "table") and ep.origin_snapshot or nil
   return finalize_capture(rule.id, nil, nil, {
     rule_id = rule.id,
     habit_category = rule.habit,
     curriculum_ref = rule.curriculum_ref,
-    project_root = ep and ep.project_root or nil,
-    bufnr = ep and ep.bufnr or nil,
+    origin = origin,
+    project_root = path,
+    path = path,
+    bufnr = bufnr,
     silent = true,
   })
 end
 
-local function extract_symbol_from_cursor()
-  local mode = vim.fn.mode()
+--- Extract symbol under cursor or normalized visual selection (handles reverse selections,
+--- UTF-8 multibyte chars, and trailing CRLF).
+function M.extract_symbol_from_cursor(opts)
+  opts = opts or {}
+  local bufnr = (opts.bufnr and opts.bufnr ~= 0) and opts.bufnr or vim.api.nvim_get_current_buf()
+  local mode = opts.mode or vim.fn.mode()
   if mode == "v" or mode == "V" or mode == "\22" then
-    local _, srow, scol = unpack(vim.fn.getpos("v"))
-    local _, erow, ecol = unpack(vim.fn.getpos("."))
-    if srow > erow or (srow == erow and scol > ecol) then
-      srow, erow = erow, srow
-      scol, ecol = ecol, scol
-    end
-    local end_line = vim.api.nvim_buf_get_lines(0, erow - 1, erow, false)[1] or ""
-    local safe_scol = math.max(0, scol - 1)
-    local safe_ecol = math.min(math.max(0, ecol), #end_line)
-    local ok, lines = pcall(vim.api.nvim_buf_get_text, 0, srow - 1, safe_scol, erow - 1, safe_ecol, {})
-    pcall(vim.api.nvim_input, "<Esc>")
-    if ok and lines and #lines > 0 then
-      local txt = vim.trim(table.concat(lines, " "))
-      if txt ~= "" then
-        return txt:sub(1, 80)
-      end
+    local txt = ui_helpers.get_visual_selection(bufnr, {
+      mode = mode,
+      start_pos = opts.start_pos,
+      end_pos = opts.end_pos,
+      exit_visual = opts.exit_visual,
+    })
+    txt = vim.trim((txt or ""):gsub("[\r\n]+", " "))
+    if txt ~= "" then
+      return txt:sub(1, 80)
     end
   end
-  return vim.fn.expand("<cword>")
+  return (vim.fn.expand("<cword>") or ""):gsub("\r", "")
 end
 
 --- Capture symbol at cursor (<leader>mk): captures & validates origin before LSP,
@@ -679,7 +686,7 @@ function M.capture_at_cursor(opts)
     return nil, pre_auth.reason
   end
 
-  local symbol = opts.symbol or extract_symbol_from_cursor()
+  local symbol = opts.symbol or M.extract_symbol_from_cursor({ bufnr = bufnr })
   if not symbol or vim.trim(symbol) == "" then
     if opts.silent ~= true then
       vim.notify("Coach: place cursor on a symbol to capture.", vim.log.levels.INFO, { title = "Coach Capture" })
@@ -720,6 +727,12 @@ function M.capture_at_cursor(opts)
         timer:close()
       end)
       timer = nil
+    end
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      if opts.on_done then
+        opts.on_done(nil, "buffer_wiped")
+      end
+      return
     end
     -- Re-verify captured origin inside finalize_capture (cancels on root drift).
     finalize_capture(symbol, hover_sig, def_info, {

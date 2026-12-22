@@ -19,11 +19,10 @@ local builtin_ui_select = vim.ui.select
 
 M.ns = vim.api.nvim_create_namespace("coach")
 
-local card_buf_mgr = ui_helpers.create_buffer_manager("CoachCard")
+-- Single reusable focusable Coach window shared across card, staged review, ledger, keys,
+-- retrieval, and test views (Strategy §4 / P11).
+local card_buf_mgr = ui_helpers.create_buffer_manager("Coach")
 local card_win_mgr = ui_helpers.create_window_manager(card_buf_mgr)
-
-local ledger_buf_mgr = ui_helpers.create_buffer_manager("CoachLedger")
-local ledger_win_mgr = ui_helpers.create_window_manager(ledger_buf_mgr)
 
 local badge_state = {
   counts = {}, -- [bufnr] = N
@@ -37,6 +36,8 @@ local card_state = {
   req_id = 0,
   active_reveal_id = nil,
   prev_win = nil,
+  active_view = nil, -- "card" | "review" | "ledger" | "keys" | "retrieval" | "test" | nil
+  view_seq = 0,
 }
 
 -- ==================== PASSIVE WHISPER SURFACE (L0) ====================
@@ -209,8 +210,7 @@ local function extract_episode_snippet(ep)
   return table.concat(lines, "\n")
 end
 
-local function scrub_card(reason)
-  local restore_win = card_state.prev_win
+local function cancel_active_card_state(reason)
   card_state.req_id = card_state.req_id + 1
   if card_state.ep and card_state.active_reveal_id then
     pcall(ladder.reduce, card_state.ep, {
@@ -225,9 +225,25 @@ local function scrub_card(reason)
   card_state.active_reveal_id = nil
   card_state.ep = nil
   card_state.origin = nil
+end
+
+local function remember_prev_win()
+  local cur_win = vim.api.nvim_get_current_win()
+  local existing_win = card_win_mgr.get()
+  if vim.api.nvim_win_is_valid(cur_win) and cur_win ~= existing_win then
+    card_state.prev_win = cur_win
+  end
+end
+
+local function scrub_card(reason)
+  local restore_win = card_state.prev_win or card_win_mgr.prev_win()
+  local was_card = (card_state.active_view == "card")
+  card_state.view_seq = card_state.view_seq + 1
+  cancel_active_card_state(reason)
+  card_state.active_view = nil
   card_state.prev_win = nil
-  card_win_mgr.close()
-  if card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
+  card_win_mgr.close({ restore_focus = false })
+  if was_card and card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
     vim.bo[card_buf_mgr.buf_id].modifiable = true
     vim.api.nvim_buf_set_lines(card_buf_mgr.buf_id, 0, -1, false, {})
     vim.bo[card_buf_mgr.buf_id].modifiable = false
@@ -237,8 +253,108 @@ local function scrub_card(reason)
   end
 end
 
+function M.close_window(reason)
+  scrub_card(reason or "window_closed")
+end
+
 function M.close_card()
   scrub_card("card_closed")
+end
+
+--- Close the shared Coach window before native test, DAP, or diff/jump UI takes focus.
+--- Bumps view_seq so any late callback stays closed and cannot reopen the window.
+function M.close_for_external_ui(reason)
+  card_state.view_seq = card_state.view_seq + 1
+  cancel_active_card_state(reason or "external_ui")
+  local restore_win = card_state.prev_win or card_win_mgr.prev_win()
+  card_state.active_view = nil
+  card_state.prev_win = nil
+  card_win_mgr.close({ restore_focus = false })
+  if restore_win and vim.api.nvim_win_is_valid(restore_win) then
+    pcall(vim.api.nvim_set_current_win, restore_win)
+  end
+end
+
+--- Returns true ONLY when the shared Coach window is currently open (and optionally
+--- matches the expected surface name and view_seq generation token).
+function M.is_window_open(expected_surface, expected_seq)
+  if not card_win_mgr.get() then
+    return false
+  end
+  if expected_surface ~= nil and card_state.active_view ~= expected_surface then
+    return false
+  end
+  if expected_seq ~= nil and card_state.view_seq ~= expected_seq then
+    return false
+  end
+  return true
+end
+
+--- Render any Coach surface (card, review, ledger, keys, retrieval, test) inside the
+--- single reusable focusable Coach window, binding local actions from `coach.keymaps`.
+--- Returns { win = win, buf = buf, view_seq = seq }.
+function M.show_view(opts)
+  opts = opts or {}
+  local surface = opts.surface or "card"
+  local preserve_prev = (card_win_mgr.get() ~= nil)
+  if opts.preserve_prev_win ~= nil then
+    preserve_prev = opts.preserve_prev_win
+  end
+
+  if not preserve_prev then
+    remember_prev_win()
+  end
+
+  -- Switching away from an active card cancels pending card reveals without losing prev_win.
+  if surface ~= "card" and card_state.active_view == "card" then
+    cancel_active_card_state("switched_to_" .. surface)
+  end
+
+  card_state.view_seq = card_state.view_seq + 1
+  card_state.active_view = surface
+
+  local buf = card_buf_mgr.get()
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].modifiable = true
+  card_buf_mgr.set_lines(opts.lines or {})
+  card_buf_mgr.set_filetype(opts.filetype or "markdown")
+  vim.bo[buf].modifiable = false
+
+  local extra_keymaps = opts.extra_keymaps
+  if not extra_keymaps then
+    local handlers = vim.tbl_extend("force", {}, opts.handlers or {})
+    if handlers.q == nil then
+      handlers.q = function()
+        M.close_window("user_closed")
+      end
+    end
+    extra_keymaps = keymaps.build_local_keymaps(surface, handlers, {
+      include_keys = opts.include_keys,
+    })
+  end
+
+  local on_close = opts.on_close or function(reason)
+    M.close_window(reason or "user_closed")
+  end
+
+  local win = card_win_mgr.show({
+    title = opts.title or " Coach ",
+    footer = opts.footer,
+    extra_keymaps = extra_keymaps,
+    on_close = on_close,
+    preserve_prev_win = true,
+    focus = opts.focus,
+    scroll_to_top = opts.scroll_to_top,
+  })
+
+  return {
+    win = win,
+    buf = buf,
+    view_seq = card_state.view_seq,
+  }
 end
 
 local function resolve_episode_origin(ep)
@@ -762,500 +878,469 @@ render_card = function(ep, extra_notice)
     )
   end
 
-  local extra_keymaps = {
-    {
-      key = "q",
-      desc = action_desc("q", "Close Coach card"),
-      action = function()
-        scrub_card("user_closed")
-      end,
-    },
-    {
-      key = "<Esc>",
-      desc = action_desc("<Esc>", "Close Coach card"),
-      action = function()
-        scrub_card("user_closed")
-      end,
-    },
-    {
-      key = "a",
-      desc = action_desc("a", "Commit prediction or self-explain"),
-      action = function()
-        if is_predictive then
-          vim.ui.input({ prompt = "Prediction (expected values, or 'I don't know yet'): " }, function(pred)
-            if not pred or vim.trim(pred) == "" then
+  local handlers = {}
+  local include_keys = {
+    a = true,
+    v = true,
+    n = true,
+    f = true,
+    ["!"] = true,
+    d = true,
+    k = true,
+    x = true,
+    q = true,
+    ["<Esc>"] = true,
+  }
+
+  handlers.q = function()
+    scrub_card("user_closed")
+  end
+
+  handlers.a = function()
+    if is_predictive then
+      vim.ui.input({ prompt = "Prediction (expected values, or 'I don't know yet'): " }, function(pred)
+        if not pred or vim.trim(pred) == "" then
+          return
+        end
+        vim.ui.input({ prompt = "Mechanism (which line / why): " }, function(mech)
+          local cur_origin = resolve_episode_origin(ep)
+          local cur_mode = resolve_live_mode(ep, cur_origin)
+          local clean_pred = vim.trim(pred)
+          local clean_mech = (type(mech) == "string") and vim.trim(mech) or ""
+          local _, _, ps = ensure_predictive_stage_state(ep, rule)
+          if ps then
+            if not ps.committed then
+              ps.committed = true
+              ps.first_prediction = clean_pred
+              ps.first_mechanism = clean_mech
+            end
+            ps.latest_prediction = clean_pred
+            ps.latest_mechanism = clean_mech
+          end
+          -- Record metadata-only attempt in reducer (zero raw prediction text persisted!).
+          ladder.reduce(ep, {
+            type = "attempt",
+            has_prediction = true,
+            has_mechanism = (clean_mech ~= ""),
+            verdict = "not_run",
+            mode = cur_mode,
+            origin = cur_origin,
+          })
+          render_card(ep)
+        end)
+      end)
+      return
+    end
+
+    vim.ui.input({ prompt = "Explain the mechanism (1-2 sentences): " }, function(answer)
+      if not answer or vim.trim(answer) == "" then
+        return
+      end
+      ladder.grade_explanation(ep, answer, function(res)
+        local rubric = res.rubric or rule.mechanism_rubric or "Verify against the official Microsoft Learn doc."
+        vim.ui.select(
+          { "Yes — matched mechanism", "No — guessed / missed" },
+          { prompt = "Canonical mechanism: " .. rubric .. " | Did your answer match?" },
+          function(choice)
+            if not choice then
               return
             end
-            vim.ui.input({ prompt = "Mechanism (which line / why): " }, function(mech)
-              local cur_origin = resolve_episode_origin(ep)
-              local cur_mode = resolve_live_mode(ep, cur_origin)
-              local clean_pred = vim.trim(pred)
-              local clean_mech = (type(mech) == "string") and vim.trim(mech) or ""
-              local _, _, ps = ensure_predictive_stage_state(ep, rule)
-              if ps then
-                if not ps.committed then
-                  ps.committed = true
-                  ps.first_prediction = clean_pred
-                  ps.first_mechanism = clean_mech
-                end
-                ps.latest_prediction = clean_pred
-                ps.latest_mechanism = clean_mech
-              end
-              -- Record metadata-only attempt in reducer (zero raw prediction text persisted!).
-              ladder.reduce(ep, {
-                type = "attempt",
-                has_prediction = true,
-                has_mechanism = (clean_mech ~= ""),
-                verdict = "not_run",
-                mode = cur_mode,
-                origin = cur_origin,
-              })
-              render_card(ep)
-            end)
-          end)
-          return
-        end
-
-        vim.ui.input({ prompt = "Explain the mechanism (1-2 sentences): " }, function(answer)
-          if not answer or vim.trim(answer) == "" then
-            return
+            local passed = choice:sub(1, 3) == "Yes"
+            ladder.record_self_explanation(ep, passed, "none")
+            if passed then
+              render_card(
+                ep,
+                "**Recorded:** Mechanism explanation committed. Verify with a test or debugger."
+              )
+            else
+              render_card(
+                ep,
+                "**Verify, don't guess:** "
+                  .. rubric
+                  .. "\nPress `[d]` for official Microsoft Learn docs or `[n]` for the next hint."
+              )
+            end
           end
-          ladder.grade_explanation(ep, answer, function(res)
-            local rubric = res.rubric or rule.mechanism_rubric or "Verify against the official Microsoft Learn doc."
-            vim.ui.select(
-              { "Yes — matched mechanism", "No — guessed / missed" },
-              { prompt = "Canonical mechanism: " .. rubric .. " | Did your answer match?" },
-              function(choice)
-                if not choice then
-                  return
-                end
-                local passed = choice:sub(1, 3) == "Yes"
-                ladder.record_self_explanation(ep, passed, "none")
-                if passed then
-                  render_card(
-                    ep,
-                    "**Recorded:** Mechanism explanation committed. Verify with a test or debugger."
-                  )
-                else
-                  render_card(
-                    ep,
-                    "**Verify, don't guess:** "
-                      .. rubric
-                      .. "\nPress `[d]` for official Microsoft Learn docs or `[n]` for the next hint."
-                  )
-                end
-              end
-            )
-          end)
-        end)
-      end,
-    },
-    {
-      key = "v",
-      desc = action_desc("v", "Record observed check"),
-      action = function()
-        local check_items = {
-          { id = "test", label = "test — unit test run" },
-          { id = "debugger", label = "debugger — stepped with breakpoint" },
-          { id = "docs", label = "docs — checked official reference (leaves execution unrun)" },
-          { id = "self_report", label = "self-report — reasoned without running" },
+        )
+      end)
+    end)
+  end
+
+  handlers.v = function()
+    local check_items = {
+      { id = "test", label = "test — unit test run" },
+      { id = "debugger", label = "debugger — stepped with breakpoint" },
+      { id = "docs", label = "docs — checked official reference (leaves execution unrun)" },
+      { id = "self_report", label = "self-report — reasoned without running" },
+    }
+    local check_labels = {}
+    for _, item in ipairs(check_items) do
+      table.insert(check_labels, item.label)
+    end
+    vim.ui.select(check_labels, { prompt = "How did you check?" }, function(check_choice, check_idx)
+      if not check_choice then
+        return
+      end
+      local check_kind = (check_items[check_idx] and check_items[check_idx].id)
+        or (check_choice:match("^test") and "test")
+        or (check_choice:match("^debugger") and "debugger")
+        or (check_choice:match("^docs") and "docs")
+        or "self_report"
+
+      local function ask_verdict(exec_state)
+        local verdict_items = {
+          { id = "matched", label = "matched — observation matched prediction" },
+          { id = "contradicted", label = "contradicted — observation contradicted prediction" },
+          { id = "not_run", label = "not_run — not verified yet" },
         }
-        local check_labels = {}
-        for _, item in ipairs(check_items) do
-          table.insert(check_labels, item.label)
+        local verdict_labels = {}
+        for _, item in ipairs(verdict_items) do
+          table.insert(verdict_labels, item.label)
         end
-        vim.ui.select(check_labels, { prompt = "How did you check?" }, function(check_choice, check_idx)
-          if not check_choice then
+        vim.ui.select(verdict_labels, { prompt = "Did your prediction match what you observed?" }, function(v_choice, v_idx)
+          if not v_choice then
             return
           end
-          local check_kind = (check_items[check_idx] and check_items[check_idx].id)
-            or (check_choice:match("^test") and "test")
-            or (check_choice:match("^debugger") and "debugger")
-            or (check_choice:match("^docs") and "docs")
-            or "self_report"
+          local verdict = (verdict_items[v_idx] and verdict_items[v_idx].id)
+            or (v_choice:match("^matched") and "matched")
+            or (v_choice:match("^contradicted") and "contradicted")
+            or "not_run"
 
-          local function ask_verdict(exec_state)
-            local verdict_items = {
-              { id = "matched", label = "matched — observation matched prediction" },
-              { id = "contradicted", label = "contradicted — observation contradicted prediction" },
-              { id = "not_run", label = "not_run — not verified yet" },
-            }
-            local verdict_labels = {}
-            for _, item in ipairs(verdict_items) do
-              table.insert(verdict_labels, item.label)
+          local cur_origin = resolve_episode_origin(ep)
+          local cur_mode = resolve_live_mode(ep, cur_origin)
+          ladder.reduce(ep, {
+            type = "observe_check",
+            check = check_kind,
+            execution = exec_state,
+            verdict = verdict,
+            mode = cur_mode,
+            origin = cur_origin,
+          })
+
+          if is_predictive then
+            local _, _, ps = ensure_predictive_stage_state(ep, rule)
+            if ps then
+              ps.check_kind = check_kind
+              ps.execution = exec_state
+              if ps.verdict == nil or ps.verdict == "not_run" then
+                ps.verdict = verdict
+              end
             end
-            vim.ui.select(verdict_labels, { prompt = "Did your prediction match what you observed?" }, function(v_choice, v_idx)
-              if not v_choice then
-                return
-              end
-              local verdict = (verdict_items[v_idx] and verdict_items[v_idx].id)
-                or (v_choice:match("^matched") and "matched")
-                or (v_choice:match("^contradicted") and "contradicted")
-                or "not_run"
-
-              local cur_origin = resolve_episode_origin(ep)
-              local cur_mode = resolve_live_mode(ep, cur_origin)
-              ladder.reduce(ep, {
-                type = "observe_check",
-                check = check_kind,
-                execution = exec_state,
-                verdict = verdict,
-                mode = cur_mode,
-                origin = cur_origin,
-              })
-
-              if is_predictive then
-                local _, _, ps = ensure_predictive_stage_state(ep, rule)
-                if ps then
-                  ps.check_kind = check_kind
-                  ps.execution = exec_state
-                  if ps.verdict == nil or ps.verdict == "not_run" then
-                    ps.verdict = verdict
-                  end
-                end
-              end
-
-              local notice
-              if ep.first_attempt and ep.first_attempt.verdict == "contradicted" then
-                notice = string.format(
-                  "**Check recorded:** `%s` (`%s`). First prediction remains `contradicted`. What changed?",
-                  check_kind,
-                  ep.execution_state or "not_run"
-                )
-              elseif verdict == "matched" then
-                notice = string.format(
-                  "**Check recorded:** `%s` (`%s`) — prediction `matched`.",
-                  check_kind,
-                  ep.execution_state or "not_run"
-                )
-              else
-                notice = string.format(
-                  "**Check recorded:** `%s` (execution: `%s`, result: `%s`).",
-                  check_kind,
-                  ep.execution_state or "not_run",
-                  verdict
-                )
-              end
-              render_card(ep, notice)
-            end)
           end
 
-          if check_kind == "test" or check_kind == "debugger" then
-            local exec_items = {
-              { id = "passed", label = "passed — test/check passed" },
-              { id = "failed", label = "failed — test/check failed" },
-              { id = "not_run", label = "not_run — did not finish running" },
-            }
-            local exec_labels = {}
-            for _, item in ipairs(exec_items) do
-              table.insert(exec_labels, item.label)
-            end
-            vim.ui.select(exec_labels, { prompt = "Execution result (separate from prediction match):" }, function(e_choice, e_idx)
-              if not e_choice then
-                return
-              end
-              local exec_state = (exec_items[e_idx] and exec_items[e_idx].id)
-                or (e_choice:match("^passed") and "passed")
-                or (e_choice:match("^failed") and "failed")
-                or "not_run"
-              ask_verdict(exec_state)
-            end)
-          else
-            ask_verdict("not_run")
-          end
-        end)
-      end,
-    },
-    {
-      key = "n",
-      desc = action_desc("n", "Next hint level"),
-      action = function()
-        local cur_origin = resolve_episode_origin(ep)
-        local cur_mode = resolve_live_mode(ep, cur_origin)
-        local cur_lvl = display_lvl
-        local next_lvl = cur_lvl + 1
-
-        -- Strategy §4: At L1, `n` without a committed prediction asks whether to skip (cancel by default).
-        if cur_lvl == 1 then
-          local has_attempt = (ep.first_attempt ~= nil) or ((ep.attempt_count or ep.attempts or 0) > 0)
-          local has_skip = (ep.skipped == true) or (ep.attempt_state == "skipped")
-          if not has_attempt and not has_skip then
-            vim.ui.select(
-              { "No — commit a prediction first", "Yes — skip prediction and show L2 clue (marks assisted)" },
-              { prompt = "No prediction committed yet. Skip to L2 clue?" },
-              function(choice)
-                if not choice or choice:sub(1, 3) ~= "Yes" then
-                  return
-                end
-                ladder.reduce(ep, { type = "skip", reason = "l1_skip_to_l2" })
-                ladder.reduce(ep, { type = "escalate", level = 2, mode = cur_mode, origin = cur_origin })
-                render_card(ep)
-              end
+          local notice
+          if ep.first_attempt and ep.first_attempt.verdict == "contradicted" then
+            notice = string.format(
+              "**Check recorded:** `%s` (`%s`). First prediction remains `contradicted`. What changed?",
+              check_kind,
+              ep.execution_state or "not_run"
             )
+          elseif verdict == "matched" then
+            notice = string.format(
+              "**Check recorded:** `%s` (`%s`) — prediction `matched`.",
+              check_kind,
+              ep.execution_state or "not_run"
+            )
+          else
+            notice = string.format(
+              "**Check recorded:** `%s` (execution: `%s`, result: `%s`).",
+              check_kind,
+              ep.execution_state or "not_run",
+              verdict
+            )
+          end
+          render_card(ep, notice)
+        end)
+      end
+
+      if check_kind == "test" or check_kind == "debugger" then
+        local exec_items = {
+          { id = "passed", label = "passed — test/check passed" },
+          { id = "failed", label = "failed — test/check failed" },
+          { id = "not_run", label = "not_run — did not finish running" },
+        }
+        local exec_labels = {}
+        for _, item in ipairs(exec_items) do
+          table.insert(exec_labels, item.label)
+        end
+        vim.ui.select(exec_labels, { prompt = "Execution result (separate from prediction match):" }, function(e_choice, e_idx)
+          if not e_choice then
             return
           end
-        end
+          local exec_state = (exec_items[e_idx] and exec_items[e_idx].id)
+            or (e_choice:match("^passed") and "passed")
+            or (e_choice:match("^failed") and "failed")
+            or "not_run"
+          ask_verdict(exec_state)
+        end)
+      else
+        ask_verdict("not_run")
+      end
+    end)
+  end
 
-        if next_lvl <= 3 then
-          ladder.reduce(ep, { type = "escalate", level = next_lvl, mode = cur_mode, origin = cur_origin })
-          render_card(ep)
-          return
-        end
+  handlers.n = function()
+    local cur_origin = resolve_episode_origin(ep)
+    local cur_mode = resolve_live_mode(ep, cur_origin)
+    local cur_lvl = display_lvl
+    local next_lvl = cur_lvl + 1
 
-        if next_lvl == 4 then
-          local auth4 = policy.authorize_disclosure(ep, 4, {
+    -- Strategy §4: At L1, `n` without a committed prediction asks whether to skip (cancel by default).
+    if cur_lvl == 1 then
+      local has_attempt = (ep.first_attempt ~= nil) or ((ep.attempt_count or ep.attempts or 0) > 0)
+      local has_skip = (ep.skipped == true) or (ep.attempt_state == "skipped")
+      if not has_attempt and not has_skip then
+        vim.ui.select(
+          { "No — commit a prediction first", "Yes — skip prediction and show L2 clue (marks assisted)" },
+          { prompt = "No prediction committed yet. Skip to L2 clue?" },
+          function(choice)
+            if not choice or choice:sub(1, 3) ~= "Yes" then
+              return
+            end
+            ladder.reduce(ep, { type = "skip", reason = "l1_skip_to_l2" })
+            ladder.reduce(ep, { type = "escalate", level = 2, mode = cur_mode, origin = cur_origin })
+            render_card(ep)
+          end
+        )
+        return
+      end
+    end
+
+    if next_lvl <= 3 then
+      ladder.reduce(ep, { type = "escalate", level = next_lvl, mode = cur_mode, origin = cur_origin })
+      render_card(ep)
+      return
+    end
+
+    if next_lvl == 4 then
+      local auth4 = policy.authorize_disclosure(ep, 4, {
+        mode = cur_mode,
+        rule = rule,
+        origin = cur_origin,
+        enforce_attempt_gate = false,
+      })
+      if not auth4.allowed then
+        render_card(ep, "**Blocked (Study Mode):** " .. tostring(auth4.message or policy.STUDY_REFUSAL_MSG))
+        return
+      end
+
+      local has_static_skeleton = (rule.allow_skeleton == true and type(rule.levels[4]) == "string" and rule.levels[4] ~= "")
+      local needs_skip = (ep.first_attempt == nil and (ep.attempt_count or ep.attempts or 0) == 0 and not ep.skipped)
+
+      if has_static_skeleton then
+        if needs_skip then
+          vim.ui.select(
+            { "No — stay at L3", "Yes — skip prediction and show reviewed L4 sketch" },
+            { prompt = "Skip self-attempt and reveal reviewed L4 sketch?" },
+            function(choice)
+              if choice and choice:sub(1, 3) == "Yes" then
+                ladder.reduce(ep, { type = "skip", reason = "l4_request_skip" })
+                local res = ladder.reduce(ep, {
+                  type = "escalate",
+                  level = 4,
+                  mode = cur_mode,
+                  rule = rule,
+                  origin = cur_origin,
+                  enforce_attempt_gate = true,
+                })
+                if res.denied then
+                  render_card(ep, "**Blocked:** " .. tostring(res.message or res.reason))
+                else
+                  render_card(ep)
+                end
+              end
+            end
+          )
+        else
+          local res = ladder.reduce(ep, {
+            type = "escalate",
+            level = 4,
             mode = cur_mode,
             rule = rule,
             origin = cur_origin,
-            enforce_attempt_gate = false,
+            enforce_attempt_gate = true,
           })
-          if not auth4.allowed then
-            render_card(ep, "**Blocked (Study Mode):** " .. tostring(auth4.message or policy.STUDY_REFUSAL_MSG))
-            return
+          if res.denied then
+            render_card(ep, "**Blocked:** " .. tostring(res.message or res.reason))
+          else
+            render_card(ep)
           end
+        end
+        return
+      end
 
-          local has_static_skeleton = (rule.allow_skeleton == true and type(rule.levels[4]) == "string" and rule.levels[4] ~= "")
-          local needs_skip = (ep.first_attempt == nil and (ep.attempt_count or ep.attempts or 0) == 0 and not ep.skipped)
-
-          if has_static_skeleton then
-            if needs_skip then
-              vim.ui.select(
-                { "No — stay at L3", "Yes — skip prediction and show reviewed L4 sketch" },
-                { prompt = "Skip self-attempt and reveal reviewed L4 sketch?" },
-                function(choice)
-                  if choice and choice:sub(1, 3) == "Yes" then
-                    ladder.reduce(ep, { type = "skip", reason = "l4_request_skip" })
-                    local res = ladder.reduce(ep, {
-                      type = "escalate",
-                      level = 4,
-                      mode = cur_mode,
-                      rule = rule,
-                      origin = cur_origin,
-                      enforce_attempt_gate = true,
-                    })
-                    if res.denied then
-                      render_card(ep, "**Blocked:** " .. tostring(res.message or res.reason))
-                    else
-                      render_card(ep)
-                    end
-                  end
-                end
-              )
-            else
-              local res = ladder.reduce(ep, {
-                type = "escalate",
-                level = 4,
-                mode = cur_mode,
-                rule = rule,
-                origin = cur_origin,
-                enforce_attempt_gate = true,
-              })
-              if res.denied then
-                render_card(ep, "**Blocked:** " .. tostring(res.message or res.reason))
-              else
-                render_card(ep)
-              end
-            end
-            return
+      local prompt_txt = needs_skip
+          and "Skip self-attempt and request L4 guided skeleton?"
+        or "Generate L4 guided skeleton?"
+      vim.ui.select({ "No — stay at L3", "Yes — show L4 guided skeleton" }, { prompt = prompt_txt }, function(choice)
+        if choice and choice:sub(1, 3) == "Yes" then
+          if needs_skip then
+            ladder.reduce(ep, { type = "skip", reason = "l4_request_skip" })
           end
+          run_tier3_escalation(ep, 4, { origin = cur_origin })
+        end
+      end)
+      return
+    end
 
-          local prompt_txt = needs_skip
-              and "Skip self-attempt and request L4 guided skeleton?"
-            or "Generate L4 guided skeleton?"
-          vim.ui.select({ "No — stay at L3", "Yes — show L4 guided skeleton" }, { prompt = prompt_txt }, function(choice)
-            if choice and choice:sub(1, 3) == "Yes" then
-              if needs_skip then
-                ladder.reduce(ep, { type = "skip", reason = "l4_request_skip" })
-              end
-              run_tier3_escalation(ep, 4, { origin = cur_origin })
-            end
-          end)
-          return
-        end
+    if cur_lvl == 4 then
+      request_confirmed_l5(false)
+      return
+    end
 
-        if cur_lvl == 4 then
-          request_confirmed_l5(false)
-          return
-        end
+    render_card(ep, "Already at L5 (worked answer). Press `[r]` for unified diff preview or `[d]` for official docs.")
+  end
 
-        render_card(ep, "Already at L5 (worked answer). Press `[r]` for unified diff preview or `[d]` for official docs.")
-      end,
-    },
-    {
-      key = "f",
-      desc = action_desc("f", "Logged work L5 shortcut (confirm)"),
-      action = function()
-        request_confirmed_l5(true)
-      end,
-    },
-    {
-      key = "!",
-      desc = action_desc("!", "Reveal L5 worked answer (work mode, confirm)"),
-      action = function()
-        request_confirmed_l5(true)
-      end,
-    },
-    {
-      key = "d",
-      desc = action_desc("d", "Open Microsoft Learn doc"),
-      action = function()
-        local cur_origin = resolve_episode_origin(ep)
-        local target_url = (stage and stage.doc_url)
-          or (ep.original_code and rules.doc_url_for_code and rules.doc_url_for_code(ep.original_code))
-          or rule.doc_url
-        if rules.is_verified_url and not rules.is_verified_url(target_url) then
-          render_card(ep, "**Doc Open Blocked:** unverified_catalog_url")
+  handlers.f = function()
+    request_confirmed_l5(true)
+  end
+
+  handlers.d = function()
+    local cur_origin = resolve_episode_origin(ep)
+    local target_url = (stage and stage.doc_url)
+      or (ep.original_code and rules.doc_url_for_code and rules.doc_url_for_code(ep.original_code))
+      or rule.doc_url
+    if rules.is_verified_url and not rules.is_verified_url(target_url) then
+      render_card(ep, "**Doc Open Blocked:** unverified_catalog_url")
+      return
+    end
+    local auth = policy.authorize_open_url(target_url, { origin = cur_origin })
+    if not auth.allowed then
+      render_card(ep, "**Doc Open Blocked:** " .. tostring(auth.reason))
+      return
+    end
+    ladder.reduce(ep, { type = "disclose_docs", origin = cur_origin })
+    vim.ui.open(auth.url)
+    render_card(ep)
+  end
+
+  handlers.k = function()
+    local ok_cap, capture = pcall(require, "coach.capture")
+    if ok_cap and capture.capture_rule then
+      capture.capture_rule(rule, ep)
+    else
+      pcall(ledger.record, {
+        mode = mode,
+        event_type = "concept_captured",
+        rule_id = ep.rule_id,
+        habit_category = ep.habit_category,
+        curriculum_ref = ep.curriculum_ref,
+        blind_spot_match = ep.blind_spot_match,
+        level = display_lvl,
+        max_level_viewed = ep.max_level_viewed,
+        project_root = ep.project_root,
+      })
+    end
+    if display_lvl >= 3 and not is_predictive then
+      render_card(ep, string.format("**Captured:** `%s` queued in local `concept_inbox.jsonl`.", rule.id))
+    else
+      render_card(ep, "**Captured:** concept queued in local `concept_inbox.jsonl`.")
+    end
+  end
+
+  handlers.x = function()
+    vim.ui.select(
+      {
+        "1: This occurrence only",
+        "2: This rule in this repo (local data)",
+        "3: Mute rule globally for 30 days",
+      },
+      { prompt = "Dismiss scope:" },
+      function(scope_choice)
+        if not scope_choice then
           return
         end
-        local auth = policy.authorize_open_url(target_url, { origin = cur_origin })
-        if not auth.allowed then
-          render_card(ep, "**Doc Open Blocked:** " .. tostring(auth.reason))
-          return
+        local scope = "occurrence"
+        if scope_choice:sub(1, 1) == "2" then
+          scope = "repo"
+        elseif scope_choice:sub(1, 1) == "3" then
+          scope = "global_30d"
         end
-        ladder.reduce(ep, { type = "disclose_docs", origin = cur_origin })
-        vim.ui.open(auth.url)
-        render_card(ep)
-      end,
-    },
-    {
-      key = "k",
-      desc = action_desc("k", "Capture concept to inbox"),
-      action = function()
-        local ok_cap, capture = pcall(require, "coach.capture")
-        if ok_cap and capture.capture_rule then
-          capture.capture_rule(rule, ep)
-        else
-          pcall(ledger.record, {
-            mode = mode,
-            event_type = "concept_captured",
-            rule_id = ep.rule_id,
-            habit_category = ep.habit_category,
-            curriculum_ref = ep.curriculum_ref,
-            blind_spot_match = ep.blind_spot_match,
-            level = display_lvl,
-            max_level_viewed = ep.max_level_viewed,
-            project_root = ep.project_root,
-          })
-        end
-        if display_lvl >= 3 and not is_predictive then
-          render_card(ep, string.format("**Captured:** `%s` queued in local `concept_inbox.jsonl`.", rule.id))
-        else
-          render_card(ep, "**Captured:** concept queued in local `concept_inbox.jsonl`.")
-        end
-      end,
-    },
-    {
-      key = "x",
-      desc = action_desc("x", "Dismiss and memorize"),
-      action = function()
         vim.ui.select(
-          {
-            "1: This occurrence only",
-            "2: This rule in this repo (local data)",
-            "3: Mute rule globally for 30 days",
-          },
-          { prompt = "Dismiss scope:" },
-          function(scope_choice)
-            if not scope_choice then
+          { "f: False positive", "k: Already know this" },
+          { prompt = "Reason:" },
+          function(reason_choice)
+            if not reason_choice then
               return
             end
-            local scope = "occurrence"
-            if scope_choice:sub(1, 1) == "2" then
-              scope = "repo"
-            elseif scope_choice:sub(1, 1) == "3" then
-              scope = "global_30d"
-            end
-            vim.ui.select(
-              { "f: False positive", "k: Already know this" },
-              { prompt = "Reason:" },
-              function(reason_choice)
-                if not reason_choice then
-                  return
-                end
-                local reason = (reason_choice:sub(1, 1) == "f") and "fp" or "known"
-                ladder.dismiss(ep, scope, reason)
-                scrub_card("dismissed")
-                M.publish_hints(ep.bufnr, ladder.get_episodes(ep.bufnr))
-              end
-            )
+            local reason = (reason_choice:sub(1, 1) == "f") and "fp" or "known"
+            ladder.dismiss(ep, scope, reason)
+            scrub_card("dismissed")
+            M.publish_hints(ep.bufnr, ladder.get_episodes(ep.bufnr))
           end
         )
-      end,
-    },
-  }
+      end
+    )
+  end
 
   if display_lvl == 5 and mode == "work" and ep.l5_text and ep.l5_text ~= "" then
-    table.insert(extra_keymaps, {
-      key = "r",
-      desc = "Preview unified diff apply",
-      action = function()
-        local cur_origin = resolve_episode_origin(ep)
-        local cur_mode = resolve_live_mode(ep, cur_origin)
-        if cur_mode ~= "work" then
-          scrub_card("denied_study_mode")
-          vim.notify("Coach apply blocked in study mode.", vim.log.levels.WARN, { title = "Coach" })
+    include_keys.r = true
+    handlers.r = function()
+      local cur_origin = resolve_episode_origin(ep)
+      local cur_mode = resolve_live_mode(ep, cur_origin)
+      if cur_mode ~= "work" then
+        scrub_card("denied_study_mode")
+        vim.notify("Coach apply blocked in study mode.", vim.log.levels.WARN, { title = "Coach" })
+        return
+      end
+      if cur_origin then
+        local live = policy.authorize_reopen(cur_origin, {
+          check_tick = false,
+          check_current_root = true,
+          float_buf = card_buf_mgr.buf_id,
+        })
+        if not live.allowed then
+          scrub_card(live.reason)
+          vim.notify("Coach apply blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Coach" })
           return
         end
-        if cur_origin then
-          local live = policy.authorize_reopen(cur_origin, {
-            check_tick = false,
-            check_current_root = true,
-            float_buf = card_buf_mgr.buf_id,
-          })
-          if not live.allowed then
-            scrub_card(live.reason)
-            vim.notify("Coach apply blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Coach" })
-            return
-          end
-        end
+      end
 
-        local ok_apply, apply = pcall(require, "utils.ai-apply")
-        if not ok_apply then
-          vim.notify("Coach: utils.ai-apply unavailable", vim.log.levels.WARN)
-          return
-        end
-        local src_buf = ep.bufnr
-        if not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
-          vim.notify("Coach: original buffer is no longer open", vim.log.levels.WARN)
-          return
-        end
-        card_win_mgr.close()
-        local start_l = math.max(1, (ep.lnum or 0) + 1)
-        local end_l = math.max(start_l, (ep.end_lnum or ep.lnum or 0) + 1)
-        local orig = vim.api.nvim_buf_get_lines(src_buf, start_l - 1, end_l, false)
-        apply.offer({
-          bufnr = src_buf,
-          changedtick = vim.api.nvim_buf_get_changedtick(src_buf),
-          kind = "replace",
-          start = start_l,
-          stop = end_l,
-          original = orig,
-        }, ep.l5_text, { filetype = "cs", origin = cur_origin })
-      end,
-    })
+      local ok_apply, apply = pcall(require, "utils.ai-apply")
+      if not ok_apply then
+        vim.notify("Coach: utils.ai-apply unavailable", vim.log.levels.WARN)
+        return
+      end
+      local src_buf = ep.bufnr
+      if not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
+        vim.notify("Coach: original buffer is no longer open", vim.log.levels.WARN)
+        return
+      end
+      M.close_for_external_ui("diff_apply")
+      local start_l = math.max(1, (ep.lnum or 0) + 1)
+      local end_l = math.max(start_l, (ep.end_lnum or ep.lnum or 0) + 1)
+      local orig = vim.api.nvim_buf_get_lines(src_buf, start_l - 1, end_l, false)
+      apply.offer({
+        bufnr = src_buf,
+        changedtick = vim.api.nvim_buf_get_changedtick(src_buf),
+        kind = "replace",
+        start = start_l,
+        stop = end_l,
+        original = orig,
+      }, ep.l5_text, { filetype = "cs", origin = cur_origin })
+    end
   end
 
   if is_predictive and has_next_stage then
-    table.insert(extra_keymaps, {
-      key = "c",
-      desc = action_desc("c", "Advance to next variation"),
-      action = function()
-        local idx, _, ps = ensure_predictive_stage_state(ep, rule)
-        if not (ps and ps.committed == true) then
-          render_card(ep, "**Commit first:** Press `[a]` to commit a prediction before revealing the next variation.")
-          return
-        end
-        if idx < #rule.stages then
-          ep._stage_idx = idx + 1
-          local cur_origin = resolve_episode_origin(ep)
-          local cur_mode = resolve_live_mode(ep, cur_origin)
-          -- View the fresh variation at L1 without lowering monotonic max_level_viewed or assistance.
-          ladder.reduce(ep, { type = "view", level = 1, mode = cur_mode, origin = cur_origin })
-          render_card(ep)
-        end
-      end,
-    })
+    include_keys.c = true
+    handlers.c = function()
+      local idx, _, ps = ensure_predictive_stage_state(ep, rule)
+      if not (ps and ps.committed == true) then
+        render_card(ep, "**Commit first:** Press `[a]` to commit a prediction before revealing the next variation.")
+        return
+      end
+      if idx < #rule.stages then
+        ep._stage_idx = idx + 1
+        local cur_origin = resolve_episode_origin(ep)
+        local cur_mode = resolve_live_mode(ep, cur_origin)
+        -- View the fresh variation at L1 without lowering monotonic max_level_viewed or assistance.
+        ladder.reduce(ep, { type = "view", level = 1, mode = cur_mode, origin = cur_origin })
+        render_card(ep)
+      end
+    end
   end
+
+  local extra_keymaps = keymaps.build_local_keymaps("card", handlers, { include_keys = include_keys })
 
   local footer_parts = { "[a] answer", "[v] check" }
   if is_predictive and stage_committed and has_next_stage then
@@ -1270,16 +1355,19 @@ render_card = function(ep, extra_notice)
   end
   vim.list_extend(footer_parts, { "[d] doc", "[k] capture", "[x] dismiss", "[q] close" })
 
-  -- Remember originating window so [q] restores focus cleanly.
-  local cur_win = vim.api.nvim_get_current_win()
-  if not card_win_mgr.get() or cur_win ~= card_win_mgr.get() then
-    card_state.prev_win = cur_win
-  end
+  card_state.ep = ep
+  card_state.origin = ep_origin
 
-  card_win_mgr.show({
+  M.show_view({
+    surface = "card",
     title = title,
     footer = " " .. table.concat(footer_parts, " | ") .. " ",
+    lines = lines,
+    filetype = "markdown",
     extra_keymaps = extra_keymaps,
+    on_close = function(reason)
+      scrub_card(reason or "user_closed")
+    end,
   })
   return true, nil
 end
@@ -1427,32 +1515,32 @@ function M.open_ledger()
     "**Keys:** `[d]` Open top rule doc | `[q]` Close",
   })
 
-  local buf = ledger_buf_mgr.get()
-  vim.bo[buf].modifiable = true
-  ledger_buf_mgr.set_lines(lines)
-  ledger_buf_mgr.set_filetype("markdown")
-  vim.bo[buf].modifiable = false
-
-  local extra = {}
+  local handlers = {
+    q = function()
+      M.close_window("user_closed")
+    end,
+  }
+  local include_keys = { q = true, ["<Esc>"] = true }
   if top_rule_url then
-    table.insert(extra, {
-      key = "d",
-      desc = "Open top rule Microsoft Learn doc",
-      action = function()
-        local auth = policy.authorize_open_url(top_rule_url)
-        if not auth.allowed then
-          vim.notify("Coach: cannot open URL (" .. tostring(auth.reason) .. ")", vim.log.levels.INFO, { title = "Coach" })
-          return
-        end
-        vim.ui.open(auth.url)
-      end,
-    })
+    include_keys.d = true
+    handlers.d = function()
+      local auth = policy.authorize_open_url(top_rule_url)
+      if not auth.allowed then
+        vim.notify("Coach: cannot open URL (" .. tostring(auth.reason) .. ")", vim.log.levels.INFO, { title = "Coach" })
+        return
+      end
+      vim.ui.open(auth.url)
+    end
   end
 
-  ledger_win_mgr.show({
+  M.show_view({
+    surface = "ledger",
     title = " Coach Ledger ",
     footer = top_rule_url and " [d] top rule doc | [q] close " or " [q] close ",
-    extra_keymaps = extra,
+    lines = lines,
+    filetype = "markdown",
+    handlers = handlers,
+    include_keys = include_keys,
   })
 end
 
@@ -1463,12 +1551,32 @@ function M._get_card_lines()
   return vim.api.nvim_buf_get_lines(card_buf_mgr.buf_id, 0, -1, false)
 end
 
-function M._is_card_open()
+function M._is_window_open()
   return card_win_mgr.get() ~= nil
+end
+
+function M._is_card_open()
+  return card_win_mgr.get() ~= nil and card_state.active_view == "card"
+end
+
+function M._get_view_kind()
+  return card_state.active_view
+end
+
+function M._get_view_seq()
+  return card_state.view_seq
+end
+
+function M._get_prev_win()
+  return card_state.prev_win
 end
 
 function M._get_card_buf()
   return card_buf_mgr.buf_id
+end
+
+function M._get_card_win()
+  return card_win_mgr.get()
 end
 
 function M._get_card_win_config()

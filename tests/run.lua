@@ -81,6 +81,11 @@ local SUITES = {
     module = "suites.catalog",
     desc = "P10: mechanism catalog (disposal, dispatch, copying, bounds contrasts), exact source & negative fixtures for CA2000/CA1001/CS0108/CS0114, rejects unknown URLs, aliased style warnings, custom Result, transferred ownership guesses, intentional hiding, interface advice",
   },
+  {
+    name = "review",
+    module = "suites.review",
+    desc = "P11: one reusable window for card/review/ledger/keys, keymaps table & aliases, shared episode with staged L2 logged, CRLF/spaces/Unicode/renames vs git diff --cached, reverse selections, partial staging readonly view, focus restore, stale callbacks, :CoachKeys & single-owner <leader>mc",
+  },
 }
 
 local function suite_index()
