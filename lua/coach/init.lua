@@ -639,9 +639,8 @@ function M.diff_coach(opts)
   require("coach.diff_coach").review_staged(opts)
 end
 
-function M.weekly_review()
-  -- Phase 5 ships coach/review.lua; until then surface the rolling 7-day ledger view.
-  ui.open_ledger()
+function M.weekly_review(opts)
+  return ui.open_weekly_review(opts)
 end
 
 function M.sync_tutor(opts)

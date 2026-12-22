@@ -80,11 +80,18 @@ local state = {
   path_override = nil,
   seq = 0,
   summary_cache = nil,
+  weekly_cache = nil,
   cached_queue_status = nil,
   last_migration = nil,
   last_write_state = "ok",
   last_write_error = nil,
+  summary_disk_reads = 0,
 }
+
+M.MAX_SUMMARY_BYTES = 256 * 1024 -- Bounded cold read ceiling for summary/weekly aggregates (v4 §7)
+M.DELAYED_CHECK_DAYS = 7
+M.FP_WINDOW_DISPLAYS = 10
+M.FP_DEMOTE_THRESHOLD = 2
 
 local function join_path(...)
   if vim and vim.fs and vim.fs.joinpath then
@@ -111,10 +118,21 @@ end
 function M.set_path(path)
   state.path_override = path
   state.summary_cache = nil
+  state.weekly_cache = nil
   state.cached_queue_status = nil
   state.last_migration = nil
   state.last_write_state = "ok"
   state.last_write_error = nil
+end
+
+function M.invalidate_caches()
+  state.summary_cache = nil
+  state.weekly_cache = nil
+  state.cached_queue_status = nil
+end
+
+function M._get_summary_disk_reads()
+  return state.summary_disk_reads
 end
 
 function M.get_spool_dir()
@@ -324,6 +342,7 @@ function M.record_prebuilt(rec, cb, write_opts)
   local dir = write_opts.spool_dir or M.get_spool_dir()
   local mirror_path = write_opts.mirror_path or M.get_path()
   state.summary_cache = nil
+  state.weekly_cache = nil
   state.cached_queue_status = nil
 
   local ok_sp, sp_err, sp_info = spool.append(dir, "events", line .. "\n", {
@@ -375,6 +394,7 @@ function M.record_concept(candidate, opts, cb)
   end
   local dir = opts.data_dir or M.get_dir()
   local mirror_path = opts.mirror_path
+  state.weekly_cache = nil
   state.cached_queue_status = nil
   local ok_sp, sp_err, sp_info = spool.append(dir, "concepts", clean, {
     mirror_path = mirror_path,
@@ -407,6 +427,7 @@ function M.record_handoff(candidate, opts, cb)
   end
   local dir = opts.data_dir or M.get_dir()
   local mirror_path = opts.mirror_path
+  state.weekly_cache = nil
   state.cached_queue_status = nil
   local ok_sp, sp_err, sp_info = spool.append(dir, "handoffs", clean, {
     mirror_path = mirror_path,
@@ -557,6 +578,7 @@ function M.migrate_legacy_ids(opts)
   end
 
   state.last_migration = report
+  state.weekly_cache = nil
   state.cached_queue_status = nil
   return report
 end
@@ -815,17 +837,70 @@ function M.fold_episodes(events)
   }
 end
 
+--- Read bounded trailing events from events.jsonl (skips head when file exceeds MAX_SUMMARY_BYTES).
+local function read_events_bounded(max_bytes)
+  local limit_bytes = max_bytes or M.MAX_SUMMARY_BYTES
+  local path = M.get_path()
+  local total_size = M.file_size_bytes(path)
+  local truncated = false
+  local skipped_bytes = 0
+  local events = {}
+  local file_seen = {}
+
+  local f = io.open(path, "rb")
+  if f then
+    if total_size > limit_bytes then
+      truncated = true
+      skipped_bytes = total_size - limit_bytes
+      f:seek("set", skipped_bytes)
+      -- Discard partial first line after seek so JSON decode stays aligned.
+      local _ = f:read("*l")
+    end
+    local chunk = f:read("*a") or ""
+    f:close()
+    for line in chunk:gmatch("[^\r\n]+") do
+      if line ~= "" then
+        local ok, obj = json_decode(line)
+        if ok and type(obj) == "table" then
+          local eid = obj.event_id
+          if type(eid) == "string" and eid ~= "" then
+            file_seen[eid] = true
+          end
+          table.insert(events, obj)
+        end
+      end
+    end
+  end
+
+  if not truncated then
+    local spool_records = spool.read_all_records(M.get_spool_dir(), "events", { include_done = true })
+    for _, obj in ipairs(spool_records) do
+      local eid = obj.event_id
+      if type(eid) ~= "string" or eid == "" or not file_seen[eid] then
+        if type(eid) == "string" and eid ~= "" then
+          file_seen[eid] = true
+        end
+        table.insert(events, obj)
+      end
+    end
+  end
+
+  return events, truncated, skipped_bytes
+end
+
 --- Compute rolling 7-day & 30-day per-rule statistics from events.jsonl.
 --- Preserves historical legacy reads (clearly labeled) and folds v4 practice episodes.
+--- Cached in memory until mutated or `force_refresh == true`.
 function M.get_summary(force_refresh)
   if state.summary_cache and not force_refresh then
     return state.summary_cache
   end
 
+  state.summary_disk_reads = state.summary_disk_reads + 1
   local now = os.time()
   local cutoff_7d = now - (7 * 86400)
   local cutoff_30d = now - (30 * 86400)
-  local events = M.read_events()
+  local events, truncated, skipped_bytes = read_events_bounded(M.MAX_SUMMARY_BYTES)
   local folded = M.fold_episodes(events)
 
   local by_rule = {}
@@ -980,13 +1055,388 @@ function M.get_summary(force_refresh)
     return a.rule_id < b.rule_id
   end)
 
+  -- Build bounded per-rule false-positive calibration (last 10 displays, raw denominator).
+  local fp_events_by_rule = {}
+  for _, ev in ipairs(events) do
+    local et = ev.event_type
+    local outcome = ev.outcome
+    if et == "nudge_shown" or et == "dismissed_fp" or outcome == "dismissed_fp" then
+      local rid = ev.rule_id or "UNKNOWN"
+      fp_events_by_rule[rid] = fp_events_by_rule[rid] or {}
+      table.insert(fp_events_by_rule[rid], {
+        ts = parse_ts_epoch(ev),
+        is_display = (et == "nudge_shown"),
+        is_fp = (et == "dismissed_fp" or outcome == "dismissed_fp"),
+      })
+    end
+  end
+  local fp_calibration = {}
+  for rid, items in pairs(fp_events_by_rule) do
+    table.sort(items, function(a, b)
+      return a.ts < b.ts
+    end)
+    local displays = 0
+    local fp_total = 0
+    local earliest = nil
+    local window_fp = 0
+    local recent_displays = {}
+    for _, it in ipairs(items) do
+      if it.ts > 0 and (earliest == nil or it.ts < earliest) then
+        earliest = it.ts
+      end
+      if it.is_display then
+        displays = displays + 1
+        table.insert(recent_displays, { fp = false })
+        if #recent_displays > M.FP_WINDOW_DISPLAYS then
+          table.remove(recent_displays, 1)
+        end
+      end
+      if it.is_fp then
+        fp_total = fp_total + 1
+        if #recent_displays > 0 then
+          recent_displays[#recent_displays].fp = true
+        else
+          window_fp = window_fp + 1
+        end
+      end
+    end
+    for _, slot in ipairs(recent_displays) do
+      if slot.fp then
+        window_fp = window_fp + 1
+      end
+    end
+    local fp_last_10 = math.min(window_fp, math.max(displays, fp_total))
+    local age_days = earliest and math.max(0, (now - earliest) / 86400) or 0
+    table.insert(fp_calibration, {
+      rule_id = rid,
+      displays_total = displays,
+      fp_total = fp_total,
+      fp_last_10 = fp_last_10,
+      window_size = math.min(displays, M.FP_WINDOW_DISPLAYS),
+      age_days = math.floor(age_days + 0.5),
+      demote_to_manual = (fp_last_10 >= M.FP_DEMOTE_THRESHOLD),
+    })
+  end
+  table.sort(fp_calibration, function(a, b)
+    if a.demote_to_manual ~= b.demote_to_manual then
+      return a.demote_to_manual
+    end
+    if a.fp_last_10 ~= b.fp_last_10 then
+      return a.fp_last_10 > b.fp_last_10
+    end
+    return a.rule_id < b.rule_id
+  end)
+
   state.summary_cache = {
     totals = totals,
     by_rule = by_rule,
     ranked = ranked,
     episodes = folded.episodes,
+    fp_calibration = fp_calibration,
+    truncated = truncated,
+    skipped_bytes = skipped_bytes,
+    computed_epoch = now,
   }
+  state.weekly_cache = nil
   return state.summary_cache
+end
+
+--- Return cached summary aggregate without forcing a disk re-read.
+function M.get_cached_summary()
+  return M.get_summary(false)
+end
+
+local function is_ambiguous_topic(ep)
+  local tid = ep and ep.topic_id
+  if type(tid) ~= "string" or tid == "" or tid == "unknown" then
+    return true
+  end
+  if tid == "general" and (type(ep.unit_id) ~= "string" or ep.unit_id == "") then
+    return true
+  end
+  return false
+end
+
+local function has_fresh_studio_check(ep, studio_checks, delay_sec)
+  if type(studio_checks) ~= "table" or #studio_checks == 0 then
+    return false
+  end
+  local ep_topic = ep.topic_id
+  local ep_unit = ep.unit_id
+  for _, ch in ipairs(studio_checks) do
+    if type(ch) == "table" and not ch.ambiguous and not ch.override then
+      local ts = tonumber(ch.ts_epoch) or 0
+      if ts >= (ep.last_ts + delay_sec) then
+        local topic_match = (type(ep_topic) == "string" and ep_topic ~= "" and ep_topic ~= "general" and ch.topic_id == ep_topic)
+        local unit_match = (not topic_match and type(ep_unit) == "string" and ep_unit ~= "" and ch.unit_id == ep_unit)
+        local diff_case = (ch.case_id == nil or ch.case_id ~= ep.episode_id)
+        if (topic_match or unit_match) and diff_case then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+--- Compute the `mw` weekly delayed-check view from cached aggregates (STRATEGY-V4 §8 / P19).
+--- Never estimates transfer from editor activity alone.
+--- Never includes streaks, token savings, LOC, hint-depth targets, speed-to-fix scores, or retirement by silence.
+--- Uses cached summary & cached queue status (zero disk rescans on warm calls).
+function M.get_weekly_review(opts)
+  opts = opts or {}
+  local can_use_cache = (not opts.force_refresh)
+    and opts.now == nil
+    and opts.studio_checks == nil
+    and opts.queue_status == nil
+  if can_use_cache and state.weekly_cache then
+    return state.weekly_cache
+  end
+
+  local now = tonumber(opts.now) or os.time()
+  local delay_sec = M.DELAYED_CHECK_DAYS * 86400
+  local summary = M.get_summary(opts.force_refresh == true)
+  local queue = opts.queue_status or state.cached_queue_status or {
+    sync_state = "unknown",
+    unsent_events = 0,
+    unsynced_bytes = 0,
+    quarantined_events = 0,
+    held_uncertain_handoffs = 0,
+    last_sync_ts = nil,
+  }
+  local t = summary.totals or {}
+  local studio_checks = opts.studio_checks
+
+  local due_delayed = {}
+  local awaiting = {}
+  local excluded_ambiguous = 0
+  local override_count = 0
+  local missing_topic_mapping = false
+
+  for _, ep in pairs(summary.episodes or {}) do
+    local is_assisted = (ep.assistance == "assisted")
+      or ((ep.max_level_viewed or 0) >= 2)
+      or ep.bypass_confirmed == true
+      or ep.answer_disclosed == true
+    local has_override = (ep.bypass_confirmed == true)
+    if has_override then
+      override_count = override_count + 1
+    end
+
+    if is_assisted and not has_override then
+      if is_ambiguous_topic(ep) then
+        excluded_ambiguous = excluded_ambiguous + 1
+      elseif ep.last_ts and ep.last_ts > 0 then
+        local has_topic = (type(ep.topic_id) == "string" and ep.topic_id ~= "" and ep.topic_id ~= "general")
+        if not has_topic then
+          missing_topic_mapping = true
+        end
+        local checked = has_fresh_studio_check(ep, studio_checks, delay_sec)
+        if not checked then
+          local age_sec = math.max(0, now - ep.last_ts)
+          local item = {
+            episode_id = ep.episode_id,
+            rule_id = ep.rule_id,
+            topic_id = has_topic and ep.topic_id or nil,
+            unit_id = ep.unit_id,
+            level_scope = has_topic and "topic" or "unit",
+            assistance = ep.assistance,
+            max_level_viewed = ep.max_level_viewed or 0,
+            attempt = ep.attempt,
+            first_attempt_verdict = ep.first_attempt_verdict,
+            check = ep.check or "none",
+            execution = ep.execution or "not_run",
+            terminal_state = ep.terminal_state or "open",
+            last_ts = ep.last_ts,
+            age_days = math.floor(age_sec / 86400),
+            age_sec = age_sec,
+          }
+          if age_sec >= delay_sec then
+            table.insert(due_delayed, item)
+          else
+            table.insert(awaiting, item)
+          end
+        end
+      end
+    end
+  end
+
+  table.sort(due_delayed, function(a, b)
+    if a.last_ts ~= b.last_ts then
+      return a.last_ts < b.last_ts
+    end
+    local ta = tostring(a.topic_id or a.unit_id or "")
+    local tb = tostring(b.topic_id or b.unit_id or "")
+    if ta ~= tb then
+      return ta < tb
+    end
+    return tostring(a.episode_id) < tostring(b.episode_id)
+  end)
+
+  table.sort(awaiting, function(a, b)
+    if a.last_ts ~= b.last_ts then
+      return a.last_ts < b.last_ts
+    end
+    return tostring(a.episode_id) < tostring(b.episode_id)
+  end)
+
+  -- Optional Studio check aggregation (counts unsuccessful and assisted in denominator).
+  local transfer_by_key = {}
+  local studio_ambiguous = 0
+  local studio_overrides = 0
+  local studio_unit_level = false
+  if type(studio_checks) == "table" then
+    for _, ch in ipairs(studio_checks) do
+      if type(ch) == "table" then
+        if ch.ambiguous then
+          studio_ambiguous = studio_ambiguous + 1
+        elseif ch.override then
+          studio_overrides = studio_overrides + 1
+        else
+          local has_topic = (type(ch.topic_id) == "string" and ch.topic_id ~= "")
+          local key = has_topic and ch.topic_id or tostring(ch.unit_id or "unknown")
+          local scope = has_topic and "topic" or "unit"
+          if not has_topic then
+            studio_unit_level = true
+          end
+          local bucket = transfer_by_key[key]
+          if not bucket then
+            bucket = { key = key, scope = scope, passing = 0, eligible = 0 }
+            transfer_by_key[key] = bucket
+          end
+          bucket.eligible = bucket.eligible + 1
+          if ch.passed == true and ch.assistance == "none" then
+            bucket.passing = bucket.passing + 1
+          end
+        end
+      end
+    end
+  end
+  local transfer_rows = {}
+  for _, row in pairs(transfer_by_key) do
+    table.insert(transfer_rows, row)
+  end
+  table.sort(transfer_rows, function(a, b)
+    return a.key < b.key
+  end)
+
+  local total_excluded_ambiguous = excluded_ambiguous + studio_ambiguous
+  local total_overrides = override_count + studio_overrides
+  local report_scope = (missing_topic_mapping or studio_unit_level) and "unit" or "topic"
+
+  local status
+  local quiet_week
+  local unresolved = nil
+  local missing_evidence = {}
+  local next_action
+
+  if #due_delayed > 0 then
+    status = "action_available"
+    quiet_week = false
+    unresolved = due_delayed[1]
+    table.insert(
+      missing_evidence,
+      string.format(
+        "No fresh Studio check recorded at least %d days after assisted practice (%dd old).",
+        M.DELAYED_CHECK_DAYS,
+        unresolved.age_days
+      )
+    )
+    if unresolved.execution == "not_run" then
+      table.insert(missing_evidence, "Execution check (test/debugger) was not run in the editor.")
+    end
+    if unresolved.first_attempt_verdict == nil or unresolved.first_attempt_verdict == "not_run" then
+      table.insert(missing_evidence, "First prediction verdict is still unverified.")
+    end
+    if unresolved.level_scope == "unit" then
+      table.insert(missing_evidence, "Topic mapping unavailable — reporting unit-level result.")
+    end
+    local target_label = unresolved.topic_id and ("topic `" .. unresolved.topic_id .. "`")
+      or ("unit `" .. tostring(unresolved.unit_id or "unknown") .. "` (unit-level)")
+    next_action = string.format(
+      "Run a fresh unassisted prediction check in Studio for %s (different case, no hints).",
+      target_label
+    )
+  elseif #awaiting > 0 then
+    status = "awaiting_check"
+    quiet_week = true
+    table.insert(
+      missing_evidence,
+      string.format(
+        "%d assisted prediction(s) waiting for the %d-day delayed check window.",
+        #awaiting,
+        M.DELAYED_CHECK_DAYS
+      )
+    )
+    next_action = "Insufficient evidence for a delayed check yet — wait until 7 days have elapsed or open Studio when due."
+  else
+    status = "insufficient_evidence"
+    quiet_week = true
+    table.insert(
+      missing_evidence,
+      string.format(
+        "Insufficient evidence: no assisted predictions eligible for a delayed (>= %dd) fresh Studio check.",
+        M.DELAYED_CHECK_DAYS
+      )
+    )
+    if (t.legacy_resolved_self_7d or 0) > 0 then
+      table.insert(
+        missing_evidence,
+        string.format(
+          "%d legacy resolved_self row(s) are historical only and cannot establish independent understanding.",
+          t.legacy_resolved_self_7d
+        )
+      )
+    end
+    next_action = "Insufficient evidence — a quiet week can have zero editor hints. Practice one prediction (<leader>mc) when ready."
+  end
+
+  local demoted_rules = {}
+  for _, cal in ipairs(summary.fp_calibration or {}) do
+    if cal.demote_to_manual then
+      table.insert(demoted_rules, cal)
+    end
+  end
+
+  local result = {
+    status = status,
+    quiet_week = quiet_week,
+    window_days = M.DELAYED_CHECK_DAYS,
+    report_scope = report_scope,
+    unresolved_prediction = unresolved,
+    due_delayed_count = #due_delayed,
+    awaiting_check_count = #awaiting,
+    missing_evidence = missing_evidence,
+    next_action = next_action,
+    transfer_rows = transfer_rows,
+    excluded_ambiguous_count = total_excluded_ambiguous,
+    override_count = total_overrides,
+    legacy_resolved_self_7d = t.legacy_resolved_self_7d or 0,
+    legacy_events = t.legacy_events or 0,
+    fp_calibration = summary.fp_calibration or {},
+    demoted_rules = demoted_rules,
+    observability = {
+      sync_state = queue.sync_state or "unknown",
+      unsent_events = queue.unsent_events or 0,
+      unsynced_bytes = queue.unsynced_bytes or 0,
+      quarantined_events = queue.quarantined_events or 0,
+      held_uncertain_handoffs = queue.held_uncertain_handoffs or 0,
+      last_sync_ts = queue.last_sync_ts,
+      blocked_spend_7d = t.budget_blocked_7d or 0,
+      truncated = summary.truncated == true,
+      skipped_bytes = summary.skipped_bytes or 0,
+    },
+    computed_epoch = now,
+  }
+
+  if can_use_cache then
+    state.weekly_cache = result
+  end
+  return result
+end
+
+function M.get_cached_weekly_review(opts)
+  return M.get_weekly_review(opts)
 end
 
 function M.file_size_bytes(path)

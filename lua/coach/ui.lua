@@ -26,6 +26,7 @@ local card_win_mgr = ui_helpers.create_window_manager(card_buf_mgr)
 
 local badge_state = {
   counts = {}, -- [bufnr] = N
+  labels = {}, -- [bufnr] = cached formatted badge string ("💡N")
   published_sigs = {}, -- [bufnr] = canonical signature string of last published diagnostic set
   pulsed_until = 0,
 }
@@ -133,6 +134,7 @@ function M.publish_hints(bufnr, episodes, opts)
   end
 
   badge_state.counts[bufnr] = badge_count
+  badge_state.labels[bufnr] = (badge_count > 0) and string.format("💡%d", badge_count) or ""
   if badge_count > prev_count and ladder.can_pulse_badge(now) then
     local pulse_now = type(now) == "number" and now or os.time()
     badge_state.pulsed_until = pulse_now + 10
@@ -155,6 +157,7 @@ function M.clear_hints(bufnr)
   end
   badge_state.published_sigs[bufnr] = nil
   badge_state.counts[bufnr] = nil
+  badge_state.labels[bufnr] = nil
   repaint_lualine()
   return true
 end
@@ -191,11 +194,17 @@ function M.lualine_badge()
     return ""
   end
   local bufnr = vim.api.nvim_get_current_buf()
+  local cached = badge_state.labels[bufnr]
+  if cached ~= nil then
+    return cached
+  end
   local count = badge_state.counts[bufnr] or 0
   if count <= 0 then
     return ""
   end
-  return string.format("💡%d", count)
+  cached = string.format("💡%d", count)
+  badge_state.labels[bufnr] = cached
+  return cached
 end
 
 -- ==================== HELPERS ====================
@@ -1635,10 +1644,209 @@ function M.open_retrieval_view(result, opts)
   return true, nil
 end
 
+-- ==================== WEEKLY DELAYED-CHECK VIEW (<leader>mw) ====================
+
+--- Render the `mw` delayed-check view using cached ledger aggregates inside the
+--- single reusable Coach window (replaces the weekly ledger alias, v4 P19).
+function M.open_weekly_review(opts)
+  opts = opts or {}
+  local rev = ledger.get_weekly_review(opts)
+  local unresolved = rev.unresolved_prediction
+  local obs = rev.observability or {}
+
+  local lines = {
+    "# Coach Weekly Check",
+    "",
+  }
+
+  local target_doc_url = nil
+  if rev.status == "action_available" and unresolved then
+    local scope_label = unresolved.topic_id and ("topic `" .. unresolved.topic_id .. "`")
+      or ("unit `" .. tostring(unresolved.unit_id or "unknown") .. "` (unit-level)")
+    vim.list_extend(lines, {
+      "## One Unresolved Prediction",
+      "",
+      string.format("- **Scope:** %s", scope_label),
+      string.format("- **Rule / Exercise:** `%s` (%dd since last assisted activity)", tostring(unresolved.rule_id), unresolved.age_days or 0),
+      string.format(
+        "- **Recorded evidence:** assistance=`%s` | max_level=`L%d` | check=`%s` | execution=`%s` | first_verdict=`%s`",
+        tostring(unresolved.assistance or "unobserved"),
+        unresolved.max_level_viewed or 0,
+        tostring(unresolved.check or "none"),
+        tostring(unresolved.execution or "not_run"),
+        tostring(unresolved.first_attempt_verdict or "not_run")
+      ),
+      "",
+      "## Missing Evidence",
+      "",
+    })
+    for _, m in ipairs(rev.missing_evidence or {}) do
+      table.insert(lines, "- " .. m)
+    end
+    vim.list_extend(lines, {
+      "",
+      "## Next Action",
+      "",
+      "- " .. tostring(rev.next_action),
+    })
+    local rule_obj = rules.get(unresolved.rule_id)
+    if rule_obj and rule_obj.doc_url and (not rules.is_verified_url or rules.is_verified_url(rule_obj.doc_url)) then
+      target_doc_url = rule_obj.doc_url
+    end
+  elseif rev.status == "awaiting_check" then
+    vim.list_extend(lines, {
+      "## Insufficient Evidence (Awaiting Delayed Check)",
+      "",
+      string.format("- **Awaiting %d-day window:** %d assisted prediction(s)", rev.window_days or 7, rev.awaiting_check_count or 0),
+    })
+    for _, m in ipairs(rev.missing_evidence or {}) do
+      table.insert(lines, "- " .. m)
+    end
+    vim.list_extend(lines, {
+      "",
+      "## Next Action",
+      "",
+      "- " .. tostring(rev.next_action),
+    })
+  else
+    vim.list_extend(lines, {
+      "## Insufficient Evidence",
+      "",
+    })
+    for _, m in ipairs(rev.missing_evidence or {}) do
+      table.insert(lines, "- " .. m)
+    end
+    vim.list_extend(lines, {
+      "",
+      "## Next Action",
+      "",
+      "- " .. tostring(rev.next_action),
+    })
+  end
+
+  -- Transfer summary (Studio checks only; never estimated from editor activity alone).
+  vim.list_extend(lines, {
+    "",
+    "## Delayed Transfer Status",
+    "",
+    string.format(
+      "- **Window:** >= %d days after assisted practice | **Reporting scope:** `%s` | **Awaiting check:** %d",
+      rev.window_days or 7,
+      tostring(rev.report_scope or "topic"),
+      rev.awaiting_check_count or 0
+    ),
+    string.format(
+      "- **Excluded separately:** ambiguous=`%d` | overrides=`%d` | legacy resolved_self=`%d` (historical only)",
+      rev.excluded_ambiguous_count or 0,
+      rev.override_count or 0,
+      rev.legacy_resolved_self_7d or 0
+    ),
+  })
+  if type(rev.transfer_rows) == "table" and #rev.transfer_rows > 0 then
+    table.insert(lines, "")
+    table.insert(lines, "| Scope | Key | Passing / Eligible |")
+    table.insert(lines, "|-------|-----|-------------------:|")
+    for _, row in ipairs(rev.transfer_rows) do
+      table.insert(lines, string.format("| %s | `%s` | %d / %d |", row.scope, row.key, row.passing, row.eligible))
+    end
+  else
+    table.insert(lines, "- _No Studio delayed check results available locally (Studio owns Prove & grading)._")
+  end
+
+  -- Rule false-positive calibration (raw denominator, >=2/10 flagged for manual review).
+  if type(rev.fp_calibration) == "table" and #rev.fp_calibration > 0 then
+    vim.list_extend(lines, {
+      "",
+      "## Rule Calibration (False Positives)",
+      "",
+      "| Rule | FP (last 10) | Raw FP / Displays | Age (d) | Status |",
+      "|------|-------------:|------------------:|--------:|--------|",
+    })
+    for _, cal in ipairs(rev.fp_calibration) do
+      table.insert(
+        lines,
+        string.format(
+          "| `%s` | %d / %d | %d / %d | %d | %s |",
+          cal.rule_id,
+          cal.fp_last_10 or 0,
+          cal.window_size or 0,
+          cal.fp_total or 0,
+          cal.displays_total or 0,
+          cal.age_days or 0,
+          cal.demote_to_manual and "demote to manual (pending review)" or "active"
+        )
+      )
+    end
+  end
+
+  -- Cached queue / observability footer (zero disk rescans).
+  vim.list_extend(lines, {
+    "",
+    "## Queue & Guardrails (Cached)",
+    "",
+    string.format(
+      "- **Sync state:** `%s` | **Unsent:** %d (%d bytes) | **Quarantined:** %d | **Held:** %d | **Blocked spend (7d):** %d",
+      tostring(obs.sync_state or "unknown"),
+      obs.unsent_events or 0,
+      obs.unsynced_bytes or 0,
+      obs.quarantined_events or 0,
+      obs.held_uncertain_handoffs or 0,
+      obs.blocked_spend_7d or 0
+    ),
+  })
+  if obs.truncated then
+    table.insert(
+      lines,
+      string.format("- _Bounded cold read: skipped %d older bytes in ledger._", obs.skipped_bytes or 0)
+    )
+  end
+
+  vim.list_extend(lines, {
+    "",
+    "---",
+    target_doc_url and "**Keys:** `[d]` Open checked doc | `[q]` Close" or "**Keys:** `[q]` Close",
+  })
+
+  local handlers = {
+    q = function()
+      M.close_window("user_closed")
+    end,
+  }
+  local include_keys = { q = true, ["<Esc>"] = true }
+  if target_doc_url then
+    include_keys.d = true
+    handlers.d = function()
+      local auth = policy.authorize_open_url(target_doc_url)
+      if not auth.allowed then
+        vim.notify("Coach: cannot open URL (" .. tostring(auth.reason) .. ")", vim.log.levels.INFO, { title = "Coach" })
+        return
+      end
+      vim.ui.open(auth.url)
+    end
+  end
+
+  local extra_keymaps = keymaps.build_local_keymaps("ledger", handlers, { include_keys = include_keys })
+  for _, km in ipairs(extra_keymaps) do
+    if km.key == "d" then
+      km.desc = "Open checked Microsoft Learn doc for next action"
+    end
+  end
+
+  M.show_view({
+    surface = "weekly",
+    title = " Coach · Weekly Check ",
+    footer = target_doc_url and " [d] doc | [q] close " or " [q] close ",
+    lines = lines,
+    filetype = "markdown",
+    extra_keymaps = extra_keymaps,
+  })
+  return rev
+end
+
 -- ==================== MISTAKE LEDGER FLOAT (<leader>ml) ====================
 
 function M.open_ledger()
-  local summary = ledger.get_summary(true)
+  local summary = ledger.get_summary(false)
   local t = summary.totals
 
   local lines = {
@@ -1797,6 +2005,7 @@ end
 
 function M._reset_ui_state_for_tests()
   badge_state.counts = {}
+  badge_state.labels = {}
   badge_state.published_sigs = {}
   badge_state.pulsed_until = 0
 end

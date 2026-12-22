@@ -111,6 +111,11 @@ local SUITES = {
     module = "suites.apply",
     desc = "P18: two LSP clients, multibyte ranges, reverse selections, changed line, wiped buffer, multiple/partial fences, cancelled preview; only the unchanged confirmed range changes, once, one undo; scratch test output preserved",
   },
+  {
+    name = "perf",
+    module = "suites.perf",
+    desc = "P19: mw delayed-check replaces weekly alias, quiet week insufficient evidence, old assisted prediction next action, cached aggregates for mw/health/lualine, missing provider specific reasons, path portability, precognition default off, cold/warm <5ms budgets",
+  },
 }
 
 local function suite_index()

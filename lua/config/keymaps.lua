@@ -43,37 +43,77 @@ vim.keymap.set("n", "<leader>vo", function()
 end, { desc = "Delete Other Buffers" })
 vim.keymap.set("n", "<leader>vD", "<cmd>:bd<cr>", { desc = "Delete Buffer and Window" })
 
--- Custom Command: Sparse Checkout (Clone Specific Folders)
+-- Custom Command: Sparse Checkout (Clone Specific Folders) — async, argv-only, portable
 vim.api.nvim_create_user_command("GitCloneSparse", function()
-  local url = vim.fn.input("Repo URL: ")
+  local url = vim.trim(vim.fn.input("Repo URL: ") or "")
   if url == "" then
     return
   end
 
-  -- Extract repo name
-  local name = url:match("([^/]+)%.git$") or url:match("([^/]+)$")
+  -- Extract repo name safely (strip trailing slash and .git suffix; reject traversal/options)
+  local trimmed = url:gsub("[/\\]+$", "")
+  local name = trimmed:match("([^/\\]+)%.git$") or trimmed:match("([^/\\]+)$")
+  if not name or name == "" or name == "." or name == ".." or name:sub(1, 1) == "-" then
+    vim.notify("Sparse clone aborted: invalid repository name from URL.", vim.log.levels.ERROR)
+    return
+  end
 
-  vim.notify("Initializing sparse clone for " .. name .. "...", vim.log.levels.INFO)
-
-  -- 1. Clone metadata only
-  vim.fn.system({ "git", "clone", "--filter=blob:none", "--no-checkout", url, name })
-
-  -- 2. Ask user which folder to checkout
-  local folder = vim.fn.input("Folder to checkout (e.g. src/): ")
+  local folder = vim.trim(vim.fn.input("Folder to checkout (e.g. src/): ") or "")
   if folder == "" then
     folder = "."
   end
 
-  -- 3. Configure sparse-checkout and checkout (Async)
-  vim.fn.jobstart(string.format("cd %s && git sparse-checkout set %s && git checkout", name, folder), {
-    on_exit = function(_, code)
-      if code == 0 then
-        vim.notify("Sparse clone ready in ./" .. name, vim.log.levels.INFO)
-      else
-        vim.notify("Sparse checkout failed. Check folder path.", vim.log.levels.ERROR)
+  local dest = vim.fs.joinpath(vim.fn.getcwd(), name)
+  vim.notify("Initializing sparse clone for " .. name .. "...", vim.log.levels.INFO)
+
+  -- 1. Clone metadata only (async, argv-only; no shell interpolation)
+  vim.system(
+    { "git", "clone", "--filter=blob:none", "--no-checkout", "--", url, dest },
+    { text = true },
+    vim.schedule_wrap(function(clone_res)
+      if clone_res.code ~= 0 then
+        local detail = vim.trim(clone_res.stderr or "")
+        vim.notify(
+          "Sparse clone failed" .. (detail ~= "" and (": " .. detail) or "."),
+          vim.log.levels.ERROR
+        )
+        return
       end
-    end,
-  })
+
+      -- 2. Configure sparse-checkout (async, argv-only)
+      vim.system(
+        { "git", "-C", dest, "sparse-checkout", "set", "--", folder },
+        { text = true },
+        vim.schedule_wrap(function(sparse_res)
+          if sparse_res.code ~= 0 then
+            local detail = vim.trim(sparse_res.stderr or "")
+            vim.notify(
+              "Sparse checkout failed. Check folder path" .. (detail ~= "" and (": " .. detail) or "."),
+              vim.log.levels.ERROR
+            )
+            return
+          end
+
+          -- 3. Checkout selected folder (async, argv-only)
+          vim.system(
+            { "git", "-C", dest, "checkout" },
+            { text = true },
+            vim.schedule_wrap(function(co_res)
+              if co_res.code == 0 then
+                vim.notify("Sparse clone ready in " .. dest, vim.log.levels.INFO)
+              else
+                local detail = vim.trim(co_res.stderr or "")
+                vim.notify(
+                  "Sparse checkout failed during git checkout" .. (detail ~= "" and (": " .. detail) or "."),
+                  vim.log.levels.ERROR
+                )
+              end
+            end)
+          )
+        end)
+      )
+    end)
+  )
 end, {})
 
 vim.keymap.set("n", "<leader>gs", "<cmd>GitCloneSparse<cr>", { desc = "Git Sparse Clone" })

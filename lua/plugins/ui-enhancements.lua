@@ -42,12 +42,12 @@ return {
     end,
   },
 
-  -- 3. Precognition (Virtual Key Guides)
+  -- 3. Precognition (Virtual Key Guides) — disabled by default (v4 §8)
   {
     "tris203/precognition.nvim",
     event = "VeryLazy",
     opts = {
-      startVisible = true,
+      startVisible = false,
       showBlankVirtLine = true,
       hints = {
         Caret = { text = "^", prio = 2 },

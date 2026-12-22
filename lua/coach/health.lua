@@ -6,8 +6,8 @@
 --   4. Roslyn C# LSP client attached?
 --   5. Background inference status (retired in P03)
 --   6. Study Studio bridge — CACHED async probe, capabilities & snapshot status (ZERO blocking probes)
---   7. Ledger size & cached queue lag (unsent, held uncertain, quarantined, migration status)
---   8. Daily OpenRouter spend vs soft/hard budget
+--   7. Ledger size, cached queue lag & cached weekly delayed-check status
+--   8. AI provider availability (specific reason when missing) & daily OpenRouter spend
 
 local M = {}
 
@@ -115,7 +115,15 @@ function M.check()
     end
   end
   if not roslyn_found then
-    health.info("Roslyn C# LSP client: not currently attached (normal when no .cs buffer is open)")
+    local reason
+    if not (v.major > 0 or (v.major == 0 and v.minor >= 11)) then
+      reason = "Neovim " .. ver_str .. " < 0.11 (pinned easy-dotnet Roslyn skips below 0.11; manual card/CLI checks remain available)"
+    elseif vim.fn.exepath("roslyn") == "" and vim.fn.exepath("csharp-ls") == "" and vim.fn.exepath("OmniSharp") == "" then
+      reason = "no C# LSP executable found on PATH (roslyn / csharp-ls / OmniSharp)"
+    else
+      reason = "not currently attached (normal when no .cs buffer is open)"
+    end
+    health.info("Roslyn C# LSP client: " .. reason)
   end
 
   -- 5. Background inference retired (P03)
@@ -232,18 +240,19 @@ function M.check()
     health.error("Failed to load coach.bridge: " .. tostring(bridge))
   end
 
-  -- 7. Ledger size & cached queue lag
+  -- 7. Ledger size, cached queue lag & cached weekly aggregate (never forces full disk rescan)
   local ok_led, ledger = pcall(require, "coach.ledger")
   if ok_led then
-    local summary = ledger.get_summary(true)
+    local summary = ledger.get_summary(false)
     local lag = ledger.get_cached_queue_status and ledger.get_cached_queue_status() or ledger.queue_lag()
     health.ok(
       string.format(
-        "Ledger: %s (%d bytes, %d events total, %d nudges / 7d)",
+        "Ledger: %s (%d bytes, %d events total, %d nudges / 7d%s)",
         ledger.get_path(),
         lag.total_bytes,
         summary.totals.total_events,
-        summary.totals.nudges_7d
+        summary.totals.nudges_7d,
+        summary.truncated and ", bounded cold read" or ""
       )
     )
     health.info(
@@ -258,6 +267,19 @@ function M.check()
         tostring(lag.last_sync_ts or "never")
       )
     )
+    if type(ledger.get_weekly_review) == "function" then
+      local wk = ledger.get_weekly_review()
+      health.info(
+        string.format(
+          "Weekly check (cached): status=%s | awaiting=%d | due=%d | excluded_ambiguous=%d | overrides=%d",
+          tostring(wk.status or "insufficient_evidence"),
+          wk.awaiting_check_count or 0,
+          wk.due_delayed_count or 0,
+          wk.excluded_ambiguous_count or 0,
+          wk.override_count or 0
+        )
+      )
+    end
     if type(lag.last_migration) == "table" then
       health.info(
         string.format(
@@ -273,15 +295,65 @@ function M.check()
     health.error("Failed to load coach.ledger: " .. tostring(ledger))
   end
 
-  -- 8. Daily OpenRouter spend
+  -- 8. AI provider availability (specific reason when missing; zero network probes) & daily spend
+  local ok_ai, ai_cfg = pcall(require, "config.ai")
+  if ok_ai and type(ai_cfg.get_provider_info) == "function" then
+    local info = ai_cfg.get_provider_info()
+    local av = tostring(info.availability or "unknown")
+    if av == "available" or av == "configured" then
+      health.ok(
+        string.format(
+          "AI provider: %s (%s, model=%s, plane_mode=%s)",
+          tostring(info.provider or "unknown"),
+          av,
+          tostring(info.effective_model or "unknown"),
+          tostring(info.plane_mode == true)
+        )
+      )
+    elseif av == "missing_key" then
+      health.warn(
+        string.format(
+          "AI provider unavailable: missing_key — OPENROUTER_API_KEY is unset for %s (set it in secrets.env or use loopback AI_API_BASE)",
+          tostring(info.base or "openrouter")
+        )
+      )
+    elseif av == "blocked_plane_mode" then
+      health.info(
+        string.format(
+          "AI provider unavailable: blocked_plane_mode — plane mode blocks remote endpoint %s (configure loopback AI_API_BASE for local model)",
+          tostring(info.base or "remote")
+        )
+      )
+    elseif av == "disconnected" then
+      health.warn(
+        string.format(
+          "AI provider unavailable: disconnected — local model endpoint %s did not respond (%s; cloud fallback disabled)",
+          tostring(info.base or "loopback"),
+          tostring(info.last_error or "unreachable")
+        )
+      )
+    elseif av == "untrusted" then
+      health.warn(
+        string.format(
+          "AI provider unavailable: untrusted — custom non-loopback endpoint %s rejected by policy",
+          tostring(info.base or "custom")
+        )
+      )
+    else
+      health.warn(string.format("AI provider status: %s (%s)", av, tostring(info.base or "unknown")))
+    end
+  else
+    health.warn("AI provider unavailable: config.ai failed to load (" .. tostring(ai_cfg) .. ")")
+  end
+
   local ok_tr, tracker = pcall(require, "utils.ai-tracker")
   if ok_tr then
     local daily = tracker.get_daily_spend()
     local soft = tracker.budget.soft_daily_usd
     local hard = tracker.budget.hard_daily_usd
     local msg = string.format("OpenRouter daily spend: $%.4f (soft $%.2f / hard $%.2f)", daily, soft, hard)
-    if daily >= hard and not tracker.is_budget_overridden() then
-      health.warn(msg .. " — HARD CAP ACTIVE (:CoachBudgetOverride to allow)")
+    if daily >= hard then
+      health.warn(msg .. " — HARD CAP ACTIVE (override disabled in v4; paid requests blocked)")
     elseif daily >= soft then
       health.warn(msg .. " — above soft limit")
     else
