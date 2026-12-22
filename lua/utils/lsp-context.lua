@@ -4,7 +4,7 @@ local M = {}
 -- node enclosing the given line, or nil.
 function M.enclosing_node_range(bufnr, lnum)
   local ok, parser = pcall(vim.treesitter.get_parser, bufnr)
-  if not ok then
+  if not ok or not parser then
     return nil
   end
   local trees = parser:parse(true)
