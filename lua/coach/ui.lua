@@ -1,9 +1,9 @@
 -- coach/ui.lua
--- Whisper-mode UI for the C# Coach:
+-- Whisper-mode UI for the C# Coach (v4 P06 policy-gated):
 --   * Dedicated `coach` diagnostic namespace (HINT severity only, zero popups/toasts on save)
 --   * Lualine badge component (`💡N`, pulse-throttled to max 1 pulse / 5 min)
---   * Interactive Socratic Card float (`<leader>mc`) across L1-L5 with [a] [n] [!] [d] [k] [r] [x] [q]
---   * Study-mode Socratic Guard card (`open_guard_card`) for <leader>ae / <leader>aw
+--   * Interactive Socratic Card float (`<leader>mc`) across L1-L5 routed through coach/policy.lua
+--     and coach/ladder.lua's single reducer (legacy guard card deleted; zero unchecked bypass flags)
 --   * Mistake Ledger float (`<leader>ml`)
 
 local M = {}
@@ -11,6 +11,7 @@ local M = {}
 local rules = require("coach.rules")
 local ladder = require("coach.ladder")
 local ledger = require("coach.ledger")
+local policy = require("coach.policy")
 local ui_helpers = require("utils.ui-helpers")
 
 M.ns = vim.api.nvim_create_namespace("coach")
@@ -24,6 +25,13 @@ local ledger_win_mgr = ui_helpers.create_window_manager(ledger_buf_mgr)
 local badge_state = {
   counts = {}, -- [bufnr] = N
   pulsed_until = 0,
+}
+
+local card_state = {
+  ep = nil,
+  origin = nil,
+  req_id = 0,
+  active_reveal_id = nil,
 }
 
 -- ==================== PASSIVE WHISPER SURFACE (L0) ====================
@@ -114,16 +122,179 @@ local function extract_episode_snippet(ep)
   return table.concat(lines, "\n")
 end
 
+local function scrub_card(reason)
+  card_state.req_id = card_state.req_id + 1
+  if card_state.ep and card_state.active_reveal_id then
+    pcall(ladder.reduce, card_state.ep, {
+      type = "cancel_reveal",
+      request_id = card_state.active_reveal_id,
+      reason = reason or "card_closed",
+    })
+  end
+  if card_state.ep then
+    pcall(ladder.reduce, card_state.ep, { type = "close" })
+  end
+  card_state.active_reveal_id = nil
+  card_state.ep = nil
+  card_state.origin = nil
+  card_win_mgr.close()
+  if card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id) then
+    vim.bo[card_buf_mgr.buf_id].modifiable = true
+    vim.api.nvim_buf_set_lines(card_buf_mgr.buf_id, 0, -1, false, {})
+    vim.bo[card_buf_mgr.buf_id].modifiable = false
+  end
+end
+
+function M.close_card()
+  scrub_card("card_closed")
+end
+
+local function resolve_episode_origin(ep)
+  local has_buf = type(ep.bufnr) == "number"
+    and ep.bufnr > 0
+    and vim.api.nvim_buf_is_valid(ep.bufnr)
+    and vim.api.nvim_buf_get_name(ep.bufnr) ~= ""
+  if has_buf then
+    return policy.capture_origin({ bufnr = ep.bufnr })
+  end
+  if type(ep.project_root) == "string" and ep.project_root ~= "" then
+    return policy.capture_origin({ path = ep.project_root })
+  end
+  if type(ep.canonical_root) == "string" and ep.canonical_root ~= "" then
+    return policy.capture_origin({ path = ep.canonical_root })
+  end
+  return nil
+end
+
+local function is_root_switched_for_episode(ep, ep_origin)
+  local ep_root = (ep_origin and ep_origin.canonical_root) or ep.canonical_root
+  if not ep_root then
+    return false, nil
+  end
+  -- Inspect the active non-floating editor buffer.
+  local cur_win = vim.api.nvim_get_current_win()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local ok_cfg, cfg = pcall(vim.api.nvim_win_get_config, cur_win)
+  local cur_is_float = ok_cfg and type(cfg) == "table" and type(cfg.relative) == "string" and cfg.relative ~= ""
+  local active_buf = cur_buf
+  if cur_is_float or cur_buf == card_buf_mgr.buf_id then
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local ok_wc, wcfg = pcall(vim.api.nvim_win_get_config, w)
+      if not (ok_wc and type(wcfg) == "table" and type(wcfg.relative) == "string" and wcfg.relative ~= "") then
+        local b = vim.api.nvim_win_get_buf(w)
+        if b ~= card_buf_mgr.buf_id then
+          active_buf = b
+          break
+        end
+      end
+    end
+  end
+  if type(active_buf) == "number" and vim.api.nvim_buf_is_valid(active_buf) then
+    local name = vim.api.nvim_buf_get_name(active_buf)
+    if name ~= "" then
+      local cur_origin = policy.capture_origin({ bufnr = active_buf })
+      if cur_origin.canonical_root ~= ep_root then
+        return true, cur_origin
+      end
+      if cur_origin.mode == "study" and ep_origin and ep_origin.mode == "work" then
+        return true, cur_origin
+      end
+    end
+  end
+  return false, nil
+end
+
+local function resolve_live_mode(ep, ep_origin)
+  if ep_origin then
+    local live = policy.resolve_mode({
+      bufnr = (ep.bufnr and ep.bufnr > 0) and ep.bufnr or nil,
+      path = ep.project_root or ep.canonical_root,
+    })
+    return live
+  end
+  return policy.resolve_mode({ bufnr = ep.bufnr, path = ep.project_root })
+end
+
 -- ==================== SOCRATIC CARD FLOAT (<leader>mc) ====================
 
 local render_card
 
-local function run_tier3_escalation(ep, target_level)
-  local snippet = extract_episode_snippet(ep)
-  render_card(ep, string.format("_Requesting L%d (%s) via OpenRouter `flash` (or 30-day cache)…_", target_level, target_level == 4 and "guided skeleton" or "worked answer"))
+local function run_tier3_escalation(ep, target_level, esc_opts)
+  esc_opts = esc_opts or {}
+  local rule = rules.get(ep.rule_id)
+  local origin = esc_opts.origin or resolve_episode_origin(ep)
+  local live_mode = resolve_live_mode(ep, origin)
 
-  ladder.fetch_escalation(ep, target_level, snippet, {
+  -- Enforce disclosure policy BEFORE touching UI or transport.
+  local auth = policy.authorize_disclosure(ep, target_level, {
+    mode = live_mode,
+    rule = rule,
+    origin = origin,
+    enforce_attempt_gate = (target_level == 4),
+    require_confirmation = (target_level == 5),
+    confirmed = esc_opts.confirmed == true,
+  })
+  if not auth.allowed then
+    render_card(ep, "**Blocked:** " .. tostring(auth.message or auth.reason))
+    return false, auth.status
+  end
+
+  if origin then
+    local live_reopen = policy.authorize_reopen(origin, {
+      check_current_root = true,
+      float_buf = card_buf_mgr.buf_id,
+      allow_study = (target_level == 4 and rule and rule.allow_skeleton == true),
+    })
+    if not live_reopen.allowed then
+      scrub_card(live_reopen.reason)
+      vim.notify("Coach escalation blocked: " .. tostring(live_reopen.reason), vim.log.levels.WARN, { title = "Coach" })
+      return false, live_reopen.reason
+    end
+  end
+
+  card_state.req_id = card_state.req_id + 1
+  local rid = card_state.req_id
+  card_state.ep = ep
+  card_state.origin = origin
+
+  local snippet = extract_episode_snippet(ep)
+  render_card(
+    ep,
+    string.format(
+      "_Requesting L%d (%s) via session cache / policy-gated model…_",
+      target_level,
+      target_level == 4 and "guided skeleton" or "worked answer"
+    )
+  )
+
+  local req_id = ladder.fetch_escalation(ep, target_level, snippet, {
+    origin = origin,
+    mode = live_mode,
+    confirmed = esc_opts.confirmed == true,
+    enforce_attempt_gate = (target_level == 4),
+    transport = esc_opts.transport,
     on_delta = function(_, full_text)
+      -- Late or closed-card callbacks CANNOT reopen the card or leak tokens!
+      if rid ~= card_state.req_id or not card_win_mgr.get() then
+        return
+      end
+      if origin then
+        local live = policy.authorize_reopen(origin, {
+          check_current_root = true,
+          float_buf = card_buf_mgr.buf_id,
+          allow_study = (target_level == 4 and rule and rule.allow_skeleton == true),
+        })
+        if not live.allowed then
+          -- Cancel mid-stream and wipe unpermitted work text from card.
+          if target_level == 5 then
+            ep.l5_text = nil
+          elseif target_level == 4 and not (rule and rule.allow_skeleton) then
+            ep.l4_text = nil
+          end
+          scrub_card(live.reason)
+          return
+        end
+      end
       if target_level == 4 then
         ep.l4_text = full_text
       else
@@ -132,35 +303,94 @@ local function run_tier3_escalation(ep, target_level)
       render_card(ep, "_Streaming…_")
     end,
   }, function(res, err_code, err_msg)
+    card_state.active_reveal_id = nil
+    -- Never reopen a closed card or display after mode flip / root switch.
+    if rid ~= card_state.req_id or not card_win_mgr.get() then
+      return
+    end
+    if origin then
+      local live = policy.authorize_reopen(origin, {
+        check_current_root = true,
+        float_buf = card_buf_mgr.buf_id,
+        allow_study = (target_level == 4 and rule and rule.allow_skeleton == true),
+      })
+      if not live.allowed then
+        if target_level == 5 then
+          ep.l5_text = nil
+        elseif target_level == 4 and not (rule and rule.allow_skeleton) then
+          ep.l4_text = nil
+        end
+        scrub_card(live.reason)
+        return
+      end
+    end
+
     if not res then
       if err_code == "refused_study_mode" then
         render_card(ep, "**Blocked (Study Mode):** " .. tostring(err_msg))
       elseif err_code == "budget_blocked" then
         render_card(ep, "**Budget Cap Reached:** " .. tostring(err_msg))
+      elseif err_code == "policy_changed" or err_code == "origin_drift" or err_code == "stale_or_cancelled" then
+        scrub_card(err_code)
       else
         render_card(ep, "**Escalation Error:** " .. tostring(err_msg or err_code))
       end
       return
     end
-    local tag = res.cached and "_Served from 30-day local cache ($0)._"
-      or string.format("_Generated via OpenRouter (`flash`, $%.5f) & cached for 30 days._", res.cost_usd or 0)
+
+    local tag = res.cached and "_Served from bounded session cache ($0)._"
+      or string.format("_Generated via policy-gated model ($%.5f)._", res.cost_usd or 0)
     render_card(ep, tag)
   end)
+
+  card_state.active_reveal_id = req_id
+  return true, nil
 end
 
 render_card = function(ep, extra_notice)
   local rule = rules.get(ep.rule_id)
   if not rule then
     vim.notify("Coach: unknown rule " .. tostring(ep.rule_id), vim.log.levels.WARN)
-    return
+    return false, "unknown_rule"
   end
 
-  local lvl = math.max(1, math.min(ep.level or 1, 5))
-  local mode = ep.mode or ladder.get_mode()
+  local ep_origin = resolve_episode_origin(ep)
+  local mode = resolve_live_mode(ep, ep_origin)
+  local root_switched = is_root_switched_for_episode(ep, ep_origin)
+
+  local raw_lvl = math.max(1, math.min(ep.view_level or ep.level or 1, 5))
+  local has_cached_work_answer = (ep.l5_text ~= nil and ep.l5_text ~= "")
+    or (ep.l4_text ~= nil and ep.l4_text ~= "" and not rule.allow_skeleton)
+
+  -- Cross-root reopen of a cached work answer is strictly forbidden.
+  if root_switched and (raw_lvl >= 4 or has_cached_work_answer) then
+    scrub_card("origin_root_switched")
+    vim.notify(
+      "Coach: active project root changed; cached work answer cannot be reopened here.",
+      vim.log.levels.WARN,
+      { title = "Coach" }
+    )
+    return false, "origin_root_switched"
+  end
+
+  -- Enforce study cap at DISPLAY time (never leak cached L5 or unapproved L4 work answers in study mode!).
+  -- Assistance and max_level_viewed remain strictly monotonic.
+  local display_lvl = raw_lvl
+  local policy_notice = extra_notice
+  if mode == "study" then
+    local max_study_lvl = rule.allow_skeleton and 4 or 3
+    if display_lvl > max_study_lvl then
+      display_lvl = max_study_lvl
+      if not policy_notice or policy_notice == "" then
+        policy_notice = "_Study mode active: cached work answer hidden; showing permitted study level only._"
+      end
+    end
+  end
+
   local max_label = (mode == "study") and (rule.allow_skeleton and "4 (study skeleton)" or "3 (study cap)") or "5"
   local blind_badge = ep.blind_spot_match and " · ★ Blind Spot" or ""
 
-  local title = string.format(" Coach [%s · L%d/%s · %s%s] ", rule.id, lvl, max_label, rule.habit, blind_badge)
+  local title = string.format(" Coach [%s · L%d/%s · %s%s] ", rule.id, display_lvl, max_label, rule.habit, blind_badge)
 
   local lines = {
     string.format("# %s — %s", rule.id, rule.title),
@@ -168,8 +398,8 @@ render_card = function(ep, extra_notice)
     string.format(
       "**Mode:** `%s` | **Level:** `L%d` | **Max Viewed:** `L%d` | **Line:** `%d`%s",
       mode,
-      lvl,
-      ep.max_level_viewed or lvl,
+      display_lvl,
+      ep.max_level_viewed or display_lvl,
       (ep.lnum or 0) + 1,
       ep.blind_spot_match and " | **★ Active Blind Spot**" or ""
     ),
@@ -179,19 +409,27 @@ render_card = function(ep, extra_notice)
   }
 
   local body
-  if lvl == 4 then
-    body = ep.l4_text or rule.levels[3] or ""
-  elseif lvl == 5 then
-    body = ep.l5_text or ep.l4_text or rule.levels[3] or ""
+  if display_lvl == 4 then
+    if mode == "study" and not rule.allow_skeleton then
+      body = rule.levels[3] or rule.levels[1] or ""
+    else
+      body = ep.l4_text or rule.levels[3] or ""
+    end
+  elseif display_lvl == 5 then
+    if mode == "work" then
+      body = ep.l5_text or ep.l4_text or rule.levels[3] or ""
+    else
+      body = rule.levels[3] or rule.levels[1] or ""
+    end
   else
-    body = rule.levels[lvl] or rule.levels[1] or ""
+    body = rule.levels[display_lvl] or rule.levels[1] or ""
   end
 
   for _, l in ipairs(vim.split(body, "\n")) do
     table.insert(lines, l)
   end
 
-  if lvl >= 3 then
+  if display_lvl >= 3 then
     vim.list_extend(lines, {
       "",
       string.format("**Official Doc:** [%s](%s)", rule.doc_title or rule.id, rule.doc_url),
@@ -209,27 +447,27 @@ render_card = function(ep, extra_notice)
     end
   end
 
-  if lvl == 4 then
+  if display_lvl == 4 then
     table.insert(lines, "")
     if mode == "study" then
       table.insert(lines, "_Study mode: L5 full code answer is disabled (`SOUL.md`)._")
     else
-      table.insert(lines, "_Next step `[!]` reveals full L5 worked answer (logged)._")
+      table.insert(lines, "_Next step `[n]` or `[f]`/`[!]` confirms and reveals full L5 worked answer (logged)._")
     end
   end
 
-  if extra_notice and extra_notice ~= "" then
+  if policy_notice and policy_notice ~= "" then
     vim.list_extend(lines, { "", "---", "" })
-    for _, l in ipairs(vim.split(extra_notice, "\n")) do
+    for _, l in ipairs(vim.split(policy_notice, "\n")) do
       table.insert(lines, l)
     end
   end
 
   local key_hints = { "[a] Answer", "[n] Next hint" }
-  if lvl == 4 and mode == "work" then
-    table.insert(key_hints, "[!] Reveal L5")
+  if mode == "work" then
+    table.insert(key_hints, "[f]/[!] Reveal L5")
   end
-  if lvl == 5 and ep.l5_text then
+  if display_lvl == 5 and mode == "work" and ep.l5_text then
     table.insert(key_hints, "[r] Diff apply")
   end
   vim.list_extend(key_hints, { "[d] Doc", "[k] Capture", "[x] Dismiss", "[q] Close" })
@@ -246,7 +484,86 @@ render_card = function(ep, extra_notice)
   card_buf_mgr.set_filetype("markdown")
   vim.bo[buf].modifiable = false
 
+  card_state.ep = ep
+  card_state.origin = ep_origin
+
+  local function request_confirmed_l5(is_direct_shortcut)
+    local cur_origin = resolve_episode_origin(ep)
+    local cur_mode = resolve_live_mode(ep, cur_origin)
+    local auth = policy.authorize_disclosure(ep, 5, {
+      mode = cur_mode,
+      origin = cur_origin,
+      bypass = is_direct_shortcut == true,
+      require_confirmation = false,
+    })
+    if not auth.allowed then
+      render_card(ep, "**Blocked (Study Mode):** " .. tostring(auth.message or policy.STUDY_REFUSAL_MSG))
+      return
+    end
+    if cur_origin then
+      local live_check = policy.authorize_reopen(cur_origin, {
+        check_current_root = true,
+        float_buf = card_buf_mgr.buf_id,
+      })
+      if not live_check.allowed then
+        scrub_card(live_check.reason)
+        vim.notify("Coach L5 blocked: " .. tostring(live_check.reason), vim.log.levels.WARN, { title = "Coach" })
+        return
+      end
+    end
+
+    -- Cancel by default! Affirmative confirmation required even on cache hit.
+    vim.ui.select(
+      { "No — cancel", "Yes — reveal L5 worked answer (logged)" },
+      { prompt = "Reveal L5 worked answer for " .. rule.id .. "?" },
+      function(choice)
+        if not choice or choice:sub(1, 3) ~= "Yes" then
+          return
+        end
+        if cur_origin then
+          local post_live = policy.authorize_reopen(cur_origin, {
+            check_current_root = true,
+            float_buf = card_buf_mgr.buf_id,
+          })
+          if not post_live.allowed then
+            scrub_card(post_live.reason)
+            vim.notify("Coach L5 cancelled: " .. tostring(post_live.reason), vim.log.levels.WARN, { title = "Coach" })
+            return
+          end
+        end
+        if is_direct_shortcut then
+          local byp = ladder.reduce(ep, {
+            type = "bypass",
+            confirmed = true,
+            mode = "work",
+            origin = cur_origin,
+            llm_tier = "flash",
+          })
+          if byp.denied then
+            render_card(ep, "**Blocked:** " .. tostring(byp.message or byp.reason))
+            return
+          end
+        end
+        run_tier3_escalation(ep, 5, { confirmed = true, origin = cur_origin })
+      end
+    )
+  end
+
   local extra_keymaps = {
+    {
+      key = "q",
+      desc = "Close Coach card",
+      action = function()
+        scrub_card("user_closed")
+      end,
+    },
+    {
+      key = "<Esc>",
+      desc = "Close Coach card",
+      action = function()
+        scrub_card("user_closed")
+      end,
+    },
     {
       key = "a",
       desc = "Self-explain mechanism",
@@ -256,7 +573,6 @@ render_card = function(ep, extra_notice)
             return
           end
           ladder.grade_explanation(ep, answer, function(res)
-            -- Honest self-grade against canonical rubric (no background inference)
             local rubric = res.rubric or rule.mechanism_rubric or "Verify against the official Microsoft Learn doc."
             vim.ui.select(
               { "Yes — matched mechanism", "No — guessed / missed" },
@@ -270,7 +586,7 @@ render_card = function(ep, extra_notice)
                 if passed then
                   render_card(
                     ep,
-                    "**Verified:** Mechanism explained. Edit the buffer and save — Coach will auto-verify the fix."
+                    "**Recorded:** Mechanism explanation committed. Verify with a test or debugger."
                   )
                 else
                   render_card(
@@ -290,38 +606,44 @@ render_card = function(ep, extra_notice)
       key = "n",
       desc = "Next hint level",
       action = function()
-        local cur_lvl = ep.level or 1
+        local cur_origin = resolve_episode_origin(ep)
+        local cur_mode = resolve_live_mode(ep, cur_origin)
+        local cur_lvl = display_lvl
         local next_lvl = cur_lvl + 1
         if next_lvl <= 3 then
-          ladder.escalate(ep, next_lvl)
+          ladder.reduce(ep, { type = "escalate", level = next_lvl, mode = cur_mode, origin = cur_origin })
           render_card(ep)
           return
         end
 
         if next_lvl == 4 then
-          local policy, policy_msg = ladder.check_escalation_policy(ep, 4)
-          if policy == "refused_study_mode" then
-            render_card(ep, "**Blocked (Study Mode):** " .. policy_msg)
+          local auth4 = policy.authorize_disclosure(ep, 4, {
+            mode = cur_mode,
+            rule = rule,
+            origin = cur_origin,
+            enforce_attempt_gate = false,
+          })
+          if not auth4.allowed then
+            render_card(ep, "**Blocked (Study Mode):** " .. tostring(auth4.message or policy.STUDY_REFUSAL_MSG))
             return
           end
-          local prompt_txt = (ep.attempts or 0) == 0
-              and "Skip self-attempt and request L4 guided skeleton (cached 30d / OpenRouter flash)?"
-            or "Generate L4 guided skeleton (cached 30d / OpenRouter flash)?"
-          vim.ui.select({ "Yes — show L4 guided skeleton", "No — stay at L3" }, { prompt = prompt_txt }, function(choice)
+          local needs_skip = (ep.first_attempt == nil and (ep.attempt_count or ep.attempts or 0) == 0 and not ep.skipped)
+          local prompt_txt = needs_skip
+              and "Skip self-attempt and request L4 guided skeleton?"
+            or "Generate L4 guided skeleton?"
+          vim.ui.select({ "No — stay at L3", "Yes — show L4 guided skeleton" }, { prompt = prompt_txt }, function(choice)
             if choice and choice:sub(1, 3) == "Yes" then
-              run_tier3_escalation(ep, 4)
+              if needs_skip then
+                ladder.reduce(ep, { type = "skip", reason = "l4_request_skip" })
+              end
+              run_tier3_escalation(ep, 4, { origin = cur_origin })
             end
           end)
           return
         end
 
         if cur_lvl == 4 then
-          local policy, policy_msg = ladder.check_escalation_policy(ep, 5)
-          if policy == "refused_study_mode" then
-            render_card(ep, "**Blocked (Study Mode):** " .. policy_msg)
-            return
-          end
-          render_card(ep, "Press `[!]` to confirm and reveal the full L5 worked answer (logged).")
+          request_confirmed_l5(false)
           return
         end
 
@@ -329,32 +651,31 @@ render_card = function(ep, extra_notice)
       end,
     },
     {
-      key = "!",
-      desc = "Reveal L5 worked answer (work mode)",
+      key = "f",
+      desc = "Logged work L5 shortcut (confirm)",
       action = function()
-        local policy, policy_msg = ladder.check_escalation_policy(ep, 5)
-        if policy == "refused_study_mode" then
-          render_card(ep, "**Blocked (Study Mode):** " .. policy_msg)
-          return
-        end
-        vim.ui.select(
-          { "Yes — reveal L5 full code answer (logged)", "No — cancel" },
-          { prompt = "Reveal L5 worked answer for " .. rule.id .. "?" },
-          function(choice)
-            if choice and choice:sub(1, 3) == "Yes" then
-              run_tier3_escalation(ep, 5)
-            end
-          end
-        )
+        request_confirmed_l5(true)
+      end,
+    },
+    {
+      key = "!",
+      desc = "Reveal L5 worked answer (work mode, confirm)",
+      action = function()
+        request_confirmed_l5(true)
       end,
     },
     {
       key = "d",
       desc = "Open Microsoft Learn doc",
       action = function()
-        if rule.doc_url and rule.doc_url ~= "" then
-          vim.ui.open(rule.doc_url)
+        local cur_origin = resolve_episode_origin(ep)
+        local auth = policy.authorize_open_url(rule.doc_url, { origin = cur_origin })
+        if not auth.allowed then
+          render_card(ep, "**Doc Open Blocked:** " .. tostring(auth.reason))
+          return
         end
+        ladder.reduce(ep, { type = "disclose_docs", origin = cur_origin })
+        vim.ui.open(auth.url)
       end,
     },
     {
@@ -366,13 +687,13 @@ render_card = function(ep, extra_notice)
           capture.capture_rule(rule, ep)
         else
           pcall(ledger.record, {
-            mode = ep.mode or ladder.get_mode(),
+            mode = mode,
             event_type = "concept_captured",
             rule_id = ep.rule_id,
             habit_category = ep.habit_category,
             curriculum_ref = ep.curriculum_ref,
             blind_spot_match = ep.blind_spot_match,
-            level = ep.level,
+            level = display_lvl,
             max_level_viewed = ep.max_level_viewed,
             project_root = ep.project_root,
           })
@@ -410,7 +731,7 @@ render_card = function(ep, extra_notice)
                 end
                 local reason = (reason_choice:sub(1, 1) == "f") and "fp" or "known"
                 ladder.dismiss(ep, scope, reason)
-                card_win_mgr.close()
+                scrub_card("dismissed")
                 M.publish_hints(ep.bufnr, ladder.get_episodes(ep.bufnr))
               end
             )
@@ -420,41 +741,62 @@ render_card = function(ep, extra_notice)
     },
   }
 
-  if lvl == 5 and ep.l5_text and ep.l5_text ~= "" then
+  if display_lvl == 5 and mode == "work" and ep.l5_text and ep.l5_text ~= "" then
     table.insert(extra_keymaps, {
       key = "r",
       desc = "Preview unified diff apply",
       action = function()
+        local cur_origin = resolve_episode_origin(ep)
+        local cur_mode = resolve_live_mode(ep, cur_origin)
+        if cur_mode ~= "work" then
+          scrub_card("denied_study_mode")
+          vim.notify("Coach apply blocked in study mode.", vim.log.levels.WARN, { title = "Coach" })
+          return
+        end
+        if cur_origin then
+          local live = policy.authorize_reopen(cur_origin, {
+            check_tick = false,
+            check_current_root = true,
+            float_buf = card_buf_mgr.buf_id,
+          })
+          if not live.allowed then
+            scrub_card(live.reason)
+            vim.notify("Coach apply blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Coach" })
+            return
+          end
+        end
+
         local ok_apply, apply = pcall(require, "utils.ai-apply")
         if not ok_apply then
           vim.notify("Coach: utils.ai-apply unavailable", vim.log.levels.WARN)
           return
         end
-        local bufnr = ep.bufnr
-        if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+        local src_buf = ep.bufnr
+        if not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
           vim.notify("Coach: original buffer is no longer open", vim.log.levels.WARN)
           return
         end
         card_win_mgr.close()
         local start_l = math.max(1, (ep.lnum or 0) + 1)
         local end_l = math.max(start_l, (ep.end_lnum or ep.lnum or 0) + 1)
-        local orig = vim.api.nvim_buf_get_lines(bufnr, start_l - 1, end_l, false)
+        local orig = vim.api.nvim_buf_get_lines(src_buf, start_l - 1, end_l, false)
         apply.offer({
-          bufnr = bufnr,
+          bufnr = src_buf,
+          changedtick = vim.api.nvim_buf_get_changedtick(src_buf),
           kind = "replace",
           start = start_l,
           stop = end_l,
           original = orig,
-        }, ep.l5_text, { filetype = "cs" })
+        }, ep.l5_text, { filetype = "cs", origin = cur_origin })
       end,
     })
   end
 
   local footer_parts = { "[a] answer", "[n] next" }
-  if lvl == 4 and mode == "work" then
-    table.insert(footer_parts, "[!] L5")
+  if mode == "work" then
+    table.insert(footer_parts, "[f]/[!] L5")
   end
-  if lvl == 5 and ep.l5_text then
+  if display_lvl == 5 and mode == "work" and ep.l5_text then
     table.insert(footer_parts, "[r] apply")
   end
   vim.list_extend(footer_parts, { "[d] doc", "[k] capture", "[x] dismiss", "[q] close" })
@@ -464,121 +806,33 @@ render_card = function(ep, extra_notice)
     footer = " " .. table.concat(footer_parts, " | ") .. " ",
     extra_keymaps = extra_keymaps,
   })
+  return true, nil
 end
 
 function M.open_card(ep)
   if not ep then
     vim.notify("Coach: no active hint in this buffer.", vim.log.levels.INFO)
-    return
-  end
-  if (ep.level or 0) < 1 then
-    ladder.escalate(ep, 1)
-  end
-  render_card(ep)
-end
-
--- ==================== STUDY-MODE SOCRATIC GUARD CARD ====================
--- Offered when <leader>ae or <leader>aw is invoked in study mode on a .cs
--- buffer with an active coach finding at the cursor.
-
-function M.open_guard_card(ep, action_label, continue_cb)
-  if not ep then
-    if continue_cb then
-      continue_cb()
-    end
-    return
+    return false, "no_episode"
   end
 
+  local ep_origin = resolve_episode_origin(ep)
+  local mode = resolve_live_mode(ep, ep_origin)
+  local root_switched = is_root_switched_for_episode(ep, ep_origin)
   local rule = rules.get(ep.rule_id)
-  if not rule then
-    if continue_cb then
-      continue_cb()
-    end
-    return
+  local has_cached_work_answer = (ep.l5_text ~= nil and ep.l5_text ~= "")
+    or (ep.l4_text ~= nil and ep.l4_text ~= "" and not (rule and rule.allow_skeleton))
+  if root_switched and ((ep.view_level or ep.level or 0) >= 4 or has_cached_work_answer) then
+    scrub_card("origin_root_switched")
+    vim.notify(
+      "Coach: active project root changed; cached work answer cannot be reopened here.",
+      vim.log.levels.WARN,
+      { title = "Coach" }
+    )
+    return false, "origin_root_switched"
   end
 
-  if (ep.level or 0) < 1 then
-    ladder.escalate(ep, 1)
-  end
-
-  local lvl = math.max(1, math.min(ep.level or 1, 3))
-  local lines = {
-    string.format("# Socratic Guard — %s (%s)", rule.id, rule.title),
-    "",
-    string.format(
-      "> **Study Mode:** Active Coach finding on line `%d` before `%s`. Try the Socratic hint first, or press `[a]` to continue straight to AI (logged as `bypassed_ladder = true`).",
-      (ep.lnum or 0) + 1,
-      action_label or "AI"
-    ),
-    "",
-    "---",
-    "",
-  }
-
-  for _, l in ipairs(vim.split(rule.levels[lvl] or rule.levels[1] or "", "\n")) do
-    table.insert(lines, l)
-  end
-
-  vim.list_extend(lines, {
-    "",
-    "---",
-    "**Keys:** `[n]` Next Coach hint | `[a]` Continue to AI (logged bypass) | `[d]` Open Microsoft Learn doc | `[q]` Close",
-  })
-
-  local buf = card_buf_mgr.get()
-  vim.bo[buf].modifiable = true
-  card_buf_mgr.set_lines(lines)
-  card_buf_mgr.set_filetype("markdown")
-  vim.bo[buf].modifiable = false
-
-  card_win_mgr.show({
-    title = string.format(" Coach Guard [%s · L%d/3] ", rule.id, lvl),
-    footer = " [n] next hint | [a] continue to AI (logged) | [d] doc | [q] close ",
-    extra_keymaps = {
-      {
-        key = "n",
-        desc = "Advance Socratic Coach hint",
-        action = function()
-          local next_lvl = math.min(3, (ep.level or 1) + 1)
-          ladder.escalate(ep, next_lvl)
-          render_card(ep)
-        end,
-      },
-      {
-        key = "a",
-        desc = "Continue to AI (logs bypassed_ladder)",
-        action = function()
-          ep.bypassed_ladder = true
-          pcall(ledger.record, {
-            mode = ep.mode or ladder.get_mode(),
-            event_type = "bypassed_ladder",
-            rule_id = ep.rule_id,
-            habit_category = ep.habit_category,
-            curriculum_ref = ep.curriculum_ref,
-            blind_spot_match = ep.blind_spot_match,
-            level = ep.level,
-            max_level_viewed = ep.max_level_viewed,
-            bypassed_ladder = true,
-            llm_tier = "deep",
-            project_root = ep.project_root,
-          })
-          card_win_mgr.close()
-          if continue_cb then
-            continue_cb()
-          end
-        end,
-      },
-      {
-        key = "d",
-        desc = "Open Microsoft Learn doc",
-        action = function()
-          if rule.doc_url and rule.doc_url ~= "" then
-            vim.ui.open(rule.doc_url)
-          end
-        end,
-      },
-    },
-  })
+  ladder.reduce(ep, { type = "open", mode = mode })
+  return render_card(ep)
 end
 
 -- ==================== MISTAKE LEDGER FLOAT (<leader>ml) ====================
@@ -592,7 +846,7 @@ function M.open_ledger()
     "",
     string.format(
       "**Mode:** `%s` | **Quiet:** `%s` | **Log:** `%s`",
-      ladder.get_mode(),
+      ladder.get_mode({ bufnr = vim.api.nvim_get_current_buf() }),
       ladder.is_quiet() and "on" or "off",
       ledger.get_path()
     ),
@@ -668,7 +922,12 @@ function M.open_ledger()
       key = "d",
       desc = "Open top rule Microsoft Learn doc",
       action = function()
-        vim.ui.open(top_rule_url)
+        local auth = policy.authorize_open_url(top_rule_url)
+        if not auth.allowed then
+          vim.notify("Coach: cannot open URL (" .. tostring(auth.reason) .. ")", vim.log.levels.INFO, { title = "Coach" })
+          return
+        end
+        vim.ui.open(auth.url)
       end,
     })
   end
@@ -678,6 +937,21 @@ function M.open_ledger()
     footer = top_rule_url and " [d] top rule doc | [q] close " or " [q] close ",
     extra_keymaps = extra,
   })
+end
+
+function M._get_card_lines()
+  if not (card_buf_mgr.buf_id and vim.api.nvim_buf_is_valid(card_buf_mgr.buf_id)) then
+    return {}
+  end
+  return vim.api.nvim_buf_get_lines(card_buf_mgr.buf_id, 0, -1, false)
+end
+
+function M._is_card_open()
+  return card_win_mgr.get() ~= nil
+end
+
+function M._get_card_buf()
+  return card_buf_mgr.buf_id
 end
 
 return M

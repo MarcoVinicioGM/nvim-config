@@ -56,6 +56,11 @@ local SUITES = {
     module = "suites.evidence",
     desc = "P05: opaque episode IDs, immutable first attempts, explicit skips, observed checks, monotone assistance, separate terminal states, historical reads",
   },
+  {
+    name = "entrypoints",
+    module = "suites.entrypoints",
+    desc = "P06: close every study escape across AI, mentor, docs, coach; bind before callbacks; mid-stream flips, root switches, reopen, confirmed single-log work escape",
+  },
 }
 
 local function suite_index()

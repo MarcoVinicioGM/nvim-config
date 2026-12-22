@@ -8,6 +8,7 @@ local M = {}
 local detectors = require("coach.detectors")
 local ladder = require("coach.ladder")
 local ledger = require("coach.ledger")
+local policy = require("coach.policy")
 local ui = require("coach.ui")
 local keymaps = require("coach.keymaps")
 
@@ -128,40 +129,117 @@ function M.toggle_quiet()
   end
 end
 
-function M.escape_hatch_explain()
+function M.escape_hatch_explain(_opts)
+  -- Unchecked bypass flags are intentionally ignored.
   local bufnr = vim.api.nvim_get_current_buf()
-  ladder.detect_mode(bufnr, M.config.study_markers)
-  local mode = ladder.get_mode()
-  if mode == "study" then
-    vim.notify(
-      "Study-lab guard active (SOUL.md): <leader>aE direct escape hatch is disabled in study mode. Run :CoachMode work for non-study code.",
-      vim.log.levels.WARN,
-      { title = "Coach" }
-    )
-    return
-  end
-
   local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local ep = ladder.find_episode_near(bufnr, lnum)
-  if ep then
-    ep.bypassed_ladder = true
-    ladder.escalate(ep, 5, { mode = "work", record_ledger = false })
+
+  -- Bind origin & context synchronously BEFORE confirmation prompt or any async callback.
+  local origin = policy.capture_origin({ bufnr = bufnr })
+  local auth = policy.authorize_entrypoint({
+    origin = origin,
+    action = "direct_escape",
+    model = "deep",
+  })
+  if not auth.allowed then
+    if auth.redirect_to_card then
+      local ep = ladder.find_episode_at(bufnr, lnum, 1)
+      if ep then
+        ui.open_card(ep)
+      else
+        vim.notify(policy.STUDY_REFUSAL_MSG, vim.log.levels.WARN, { title = "Coach" })
+      end
+    else
+      vim.notify(
+        "Direct work escape blocked by policy: " .. tostring(auth.reason),
+        vim.log.levels.WARN,
+        { title = "Coach" }
+      )
+    end
+    return false, auth.reason
   end
 
-  pcall(ledger.record, {
-    mode = "work",
-    event_type = "bypassed_ladder",
-    rule_id = ep and ep.rule_id or "DIRECT_ESCAPE",
-    habit_category = ep and ep.habit_category or "general",
-    blind_spot_match = ep and ep.blind_spot_match or false,
-    level = 5,
-    max_level_viewed = 5,
-    bypassed_ladder = true,
-    llm_tier = "deep",
-    project_root = project_root_for(bufnr),
-  })
+  local ui_helpers = require("utils.ui-helpers")
+  local apply = require("utils.ai-apply")
+  local code, errors = ui_helpers.get_context_data()
+  local pre_ctx = {
+    code = code,
+    errors = errors,
+    filetype = vim.bo[bufnr].filetype,
+    target = apply.get_target(),
+  }
 
-  require("ai-tools").ask("explain", { skip_socratic_guard = true })
+  local ep = ladder.find_episode_at(bufnr, lnum, 1)
+  if not ep then
+    ep = ladder.new_episode({
+      rule_id = "DIRECT_ESCAPE",
+      origin = "ai",
+      cued = false,
+      bufnr = bufnr,
+      file_hash = file_hash_for(bufnr),
+      project_root = origin.canonical_root or project_root_for(bufnr),
+      canonical_root = origin.canonical_root,
+      lnum = lnum,
+      end_lnum = lnum,
+      mode = "work",
+    })
+  end
+
+  -- Work escape ALWAYS requires affirmative confirmation (cancel is default).
+  vim.ui.select(
+    { "No — cancel", "Yes — confirm direct work escape (logged)" },
+    { prompt = "Confirm direct work escape to AI Explain/Fix (" .. tostring(ep.rule_id) .. ")?" },
+    function(choice)
+      if not choice or choice:sub(1, 3) ~= "Yes" then
+        return
+      end
+
+      -- Re-verify origin, mode, and active root after confirmation!
+      local live = policy.authorize_reopen(origin, { check_current_root = true })
+      if not live.allowed then
+        vim.notify(
+          "Direct work escape cancelled by policy: " .. tostring(live.reason),
+          vim.log.levels.WARN,
+          { title = "Coach" }
+        )
+        return
+      end
+
+      local post_auth = policy.authorize_entrypoint({
+        origin = origin,
+        action = "direct_escape",
+        model = "deep",
+      })
+      if not post_auth.allowed then
+        vim.notify(
+          "Direct work escape cancelled by policy: " .. tostring(post_auth.reason),
+          vim.log.levels.WARN,
+          { title = "Coach" }
+        )
+        return
+      end
+
+      -- Route through the single reducer: logs bypassed_ladder ONCE (idempotent per episode).
+      local byp = ladder.reduce(ep, {
+        type = "bypass",
+        confirmed = true,
+        mode = "work",
+        origin = origin,
+        llm_tier = "deep",
+      })
+      if byp.denied then
+        vim.notify(tostring(byp.message or byp.reason), vim.log.levels.WARN, { title = "Coach" })
+        return
+      end
+
+      require("ai-tools").ask("explain", {
+        origin = origin,
+        captured_ctx = pre_ctx,
+        episode = ep,
+      })
+    end
+  )
+  return true, nil
 end
 
 function M.capture_concept(opts)
@@ -194,15 +272,19 @@ end
 
 local function register_commands()
   vim.api.nvim_create_user_command("CoachMode", function(cmd)
+    local cur_buf = vim.api.nvim_get_current_buf()
     local arg = vim.trim(cmd.args or "")
     if arg == "" then
-      vim.notify("Coach mode: " .. ladder.get_mode(), vim.log.levels.INFO)
+      vim.notify("Coach mode: " .. ladder.get_mode({ bufnr = cur_buf }), vim.log.levels.INFO)
       return
     end
-    local mode, err = ladder.set_mode(arg)
+    local mode, err = ladder.set_mode(arg, { bufnr = cur_buf })
     if err then
       vim.notify("CoachMode: " .. err, vim.log.levels.ERROR)
     else
+      if mode == "study" and ui.close_card then
+        pcall(ui.close_card)
+      end
       vim.notify("Coach mode set to: " .. mode, vim.log.levels.INFO)
     end
   end, {

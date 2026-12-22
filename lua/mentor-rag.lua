@@ -1,6 +1,7 @@
 local M = {}
 local ai = require("config.ai")
 local ui = require("utils.ui-helpers")
+local policy = require("coach.policy")
 
 local buf_mgr = ui.create_buffer_manager("Mentor")
 local win_mgr = ui.create_window_manager(buf_mgr)
@@ -16,7 +17,94 @@ local config = {
   model = "micro", -- cheap + precise is all RAG needs
 }
 
-local state = { index = nil, last_retrieved = nil }
+local state = {
+  index = nil,
+  last_retrieved = nil,
+  last_retrieved_origin = nil,
+  last_result_origin = nil,
+  last_result_lines = nil,
+  last_result_title = nil,
+  request_id = 0,
+  active_handle = nil,
+}
+
+local function scrub_output(reason)
+  state.request_id = state.request_id + 1
+  if state.active_handle and type(state.active_handle.cancel) == "function" then
+    local h = state.active_handle
+    state.active_handle = nil
+    pcall(h.cancel, reason or "scrubbed")
+  end
+  state.last_retrieved = nil
+  state.last_retrieved_origin = nil
+  state.last_result_origin = nil
+  state.last_result_lines = nil
+  state.last_result_title = nil
+  win_mgr.close()
+  if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
+    vim.bo[buf_mgr.buf_id].modifiable = true
+    vim.api.nvim_buf_set_lines(buf_mgr.buf_id, 0, -1, false, {})
+    vim.bo[buf_mgr.buf_id].modifiable = false
+  end
+end
+
+function M.clear_cached_output(reason)
+  scrub_output(reason)
+end
+
+function M.reset_state_for_tests()
+  scrub_output("test_reset")
+  state.index = nil
+  state.request_id = 0
+end
+
+local function redirect_study_to_card(origin)
+  local bufnr = origin and origin.bufnr
+  if type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr) then
+    local ok_lad, ladder = pcall(require, "coach.ladder")
+    local ok_ui, coach_ui = pcall(require, "coach.ui")
+    if ok_lad and ok_ui and ladder.find_episode_at and coach_ui.open_card then
+      local lnum = 0
+      if vim.api.nvim_get_current_buf() == bufnr then
+        lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+      end
+      local ep = ladder.find_episode_at(bufnr, lnum, 1)
+      if ep then
+        coach_ui.open_card(ep)
+        return
+      end
+    end
+  end
+  vim.notify(policy.STUDY_REFUSAL_MSG, vim.log.levels.WARN, { title = "Mentor Policy" })
+end
+
+local function authorize_or_block(origin, action_label)
+  local auth = policy.authorize_entrypoint({
+    origin = origin,
+    action = action_label,
+    model = config.model,
+  })
+  if not auth.allowed then
+    if auth.redirect_to_card then
+      redirect_study_to_card(origin)
+    else
+      vim.notify(
+        "Mentor request blocked by policy: " .. tostring(auth.reason),
+        vim.log.levels.WARN,
+        { title = "Mentor Policy" }
+      )
+    end
+    return nil, auth.reason
+  end
+  return auth, nil
+end
+
+local function verify_live_display(origin)
+  return policy.authorize_reopen(origin, {
+    check_current_root = true,
+    float_buf = buf_mgr.buf_id,
+  })
+end
 
 -- ==================== TF-IDF ====================
 local TFIDF = {}
@@ -195,63 +283,157 @@ local function retrieve(query, callback)
 end
 
 -- ==================== LLM ====================
-local function write_mentor_lines(lines, title, footer)
+local function write_mentor_lines(lines, title, footer, origin)
+  local live = verify_live_display(origin)
+  if not live.allowed then
+    scrub_output(live.reason)
+    vim.notify("Mentor display blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Mentor Policy" })
+    return false, live.reason
+  end
+
   local buf = buf_mgr.get()
   vim.bo[buf].modifiable = true
   buf_mgr.set_lines(lines)
   buf_mgr.set_filetype("markdown")
   vim.bo[buf].modifiable = false
+  state.last_result_origin = origin
+  state.last_result_lines = lines
+  state.last_result_title = title
   win_mgr.show({ title = title, footer = footer })
+  return true, nil
 end
 
-local function query_llm(prompt, retrieved_chunks, title)
+local function query_llm(prompt, retrieved_chunks, title, origin)
+  local auth, deny_reason = authorize_or_block(origin, title)
+  if not auth then
+    return false, deny_reason
+  end
+
+  local live_pre = verify_live_display(origin)
+  if not live_pre.allowed then
+    scrub_output(live_pre.reason)
+    return false, live_pre.reason
+  end
+
+  if state.active_handle and type(state.active_handle.cancel) == "function" then
+    local prev = state.active_handle
+    state.active_handle = nil
+    pcall(prev.cancel, "superseded")
+  end
+
   local context = ""
-  for _, c in ipairs(retrieved_chunks) do
+  for _, c in ipairs(retrieved_chunks or {}) do
     context = context .. string.format("### Source: %s\n%s\n\n", c.source, c.text)
   end
-  state.last_retrieved = retrieved_chunks
+
+  state.request_id = state.request_id + 1
+  local rid = state.request_id
 
   local full_prompt = context ~= "" and ("Context:\n" .. context .. "\n\nQuery:\n" .. prompt) or prompt
 
-  ai.call_ai({
+  local handle = ai.call_ai({
+    origin = origin,
     model = config.model,
     prompt = full_prompt,
     temperature = 0.1,
     stream = false,
     operation = title,
     callback = function(data, err)
-      if err then
-        return vim.notify("API Error: " .. err, vim.log.levels.ERROR)
+      if rid ~= state.request_id then
+        return
       end
-      write_mentor_lines(vim.split(data.text, "\n"), title, " q close ")
+      state.active_handle = nil
+
+      local live_post = verify_live_display(origin)
+      if not live_post.allowed then
+        scrub_output(live_post.reason)
+        return
+      end
+
+      if err then
+        if type(err) == "string" and (err:find("cancelled", 1, true) or err:find("blocked by policy", 1, true)) then
+          scrub_output(err)
+          return
+        end
+        return vim.notify("API Error: " .. tostring(err), vim.log.levels.ERROR)
+      end
+
+      state.last_retrieved = retrieved_chunks
+      state.last_retrieved_origin = origin
+      write_mentor_lines(vim.split((data and data.text) or "", "\n"), title, " q close ", origin)
     end,
   })
+  state.active_handle = handle
+  return true, nil
 end
 
 -- ==================== COMMANDS ====================
-function M.ask_question()
+function M.ask_question(opts)
+  opts = opts or {}
+  local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+  local auth, deny_reason = authorize_or_block(origin, "mentor_ask")
+  if not auth then
+    return false, deny_reason
+  end
+
   vim.ui.input({ prompt = "Mentor: " }, function(input)
     if not input or input == "" then
       return
     end
+    local live = verify_live_display(origin)
+    if not live.allowed then
+      vim.notify("Mentor request cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Mentor Policy" })
+      return
+    end
     retrieve(input, function(c)
-      query_llm(input, c or {}, " Mentor Response ")
+      local live2 = verify_live_display(origin)
+      if not live2.allowed then
+        return
+      end
+      query_llm(input, c or {}, " Mentor Response ", origin)
     end)
   end)
+  return true, nil
 end
 
-function M.review_buffer()
-  local code = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-  local ft = vim.bo.filetype
+function M.review_buffer(opts)
+  opts = opts or {}
+  local bufnr = vim.api.nvim_get_current_buf()
+  -- Bind origin & buffer snapshot synchronously BEFORE retrieval or LLM call.
+  local origin = opts.origin or policy.capture_origin({ bufnr = bufnr })
+  local code = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+  local ft = vim.bo[bufnr].filetype
+
+  local auth, deny_reason = authorize_or_block(origin, "mentor_review")
+  if not auth then
+    return false, deny_reason
+  end
+
   retrieve(ft .. " " .. code:sub(1, 500), function(chunks)
-    query_llm("Review this code:\n```" .. ft .. "\n" .. code .. "\n```", chunks, " Mentor Review ")
+    local live = verify_live_display(origin)
+    if not live.allowed then
+      return
+    end
+    query_llm("Review this code:\n```" .. ft .. "\n" .. code .. "\n```", chunks, " Mentor Review ", origin)
   end)
+  return true, nil
 end
 
-function M.explain_diagnostics()
-  local diags = vim.diagnostic.get(0)
+function M.explain_diagnostics(opts)
+  opts = opts or {}
+  local bufnr = vim.api.nvim_get_current_buf()
+  -- Bind origin & diagnostics snapshot synchronously BEFORE retrieval or LLM call.
+  local origin = opts.origin or policy.capture_origin({ bufnr = bufnr })
+  local diags = vim.diagnostic.get(bufnr)
+
+  local auth, deny_reason = authorize_or_block(origin, "mentor_diagnostics")
+  if not auth then
+    return false, deny_reason
+  end
+
   if #diags == 0 then
-    return vim.notify("No diagnostics!", vim.log.levels.INFO)
+    vim.notify("No diagnostics!", vim.log.levels.INFO)
+    return false, "no_diagnostics"
   end
 
   local listed = {}
@@ -261,8 +443,13 @@ function M.explain_diagnostics()
 
   local txt = table.concat(listed, "\n")
   retrieve(txt, function(c)
-    query_llm("Explain these diagnostics and how to fix them:\n" .. txt, c, " Mentor Diagnostics ")
+    local live = verify_live_display(origin)
+    if not live.allowed then
+      return
+    end
+    query_llm("Explain these diagnostics and how to fix them:\n" .. txt, c, " Mentor Diagnostics ", origin)
   end)
+  return true, nil
 end
 
 function M.index_info()
@@ -273,8 +460,19 @@ function M.index_info()
 end
 
 function M.show_retrieved()
-  if not state.last_retrieved then
-    return vim.notify("Nothing retrieved yet", vim.log.levels.INFO)
+  if not state.last_retrieved or not state.last_retrieved_origin then
+    vim.notify("Nothing retrieved yet", vim.log.levels.INFO)
+    return false, "nothing_retrieved"
+  end
+  local live = verify_live_display(state.last_retrieved_origin)
+  if not live.allowed then
+    scrub_output(live.reason)
+    vim.notify(
+      "Mentor retrieved chunks blocked by policy: " .. tostring(live.reason),
+      vim.log.levels.WARN,
+      { title = "Mentor Policy" }
+    )
+    return false, live.reason
   end
   local lines = {}
   for i, c in ipairs(state.last_retrieved) do
@@ -282,11 +480,42 @@ function M.show_retrieved()
     vim.list_extend(lines, vim.split(c.text, "\n"))
     table.insert(lines, "---")
   end
-  write_mentor_lines(lines, " Retrieved Chunks ", " q close ")
+  return write_mentor_lines(lines, " Retrieved Chunks ", " q close ", state.last_retrieved_origin)
 end
 
 function M.toggle_window()
-  win_mgr.toggle({ title = " Mentor " })
+  local existing_win = win_mgr.get()
+  if existing_win then
+    win_mgr.close()
+    return true, nil
+  end
+  if not state.last_result_origin or not state.last_result_lines then
+    scrub_output("no_cached_result")
+    vim.notify("Mentor: no permitted output to reopen for this root.", vim.log.levels.INFO, { title = "Mentor Policy" })
+    return false, "no_cached_result"
+  end
+  local live = verify_live_display(state.last_result_origin)
+  if not live.allowed then
+    scrub_output(live.reason)
+    vim.notify(
+      "Mentor reopen blocked by policy: " .. tostring(live.reason),
+      vim.log.levels.WARN,
+      { title = "Mentor Policy" }
+    )
+    return false, live.reason
+  end
+  return write_mentor_lines(state.last_result_lines, state.last_result_title or " Mentor ", " q close ", state.last_result_origin)
+end
+
+function M._get_buffer_lines()
+  if not (buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id)) then
+    return {}
+  end
+  return vim.api.nvim_buf_get_lines(buf_mgr.buf_id, 0, -1, false)
+end
+
+function M._is_window_open()
+  return win_mgr.get() ~= nil
 end
 
 return M

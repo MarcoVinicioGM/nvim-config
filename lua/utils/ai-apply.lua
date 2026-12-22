@@ -15,6 +15,7 @@ local lsp_ctx = require("utils.lsp-context")
 -- kind: "replace" (selection or enclosing function) | "insert" (above cursor) | "new" (scratch buffer)
 function M.get_target()
   local bufnr = vim.api.nvim_get_current_buf()
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
   local mode = vim.fn.mode()
 
   if mode == "v" or mode == "V" then
@@ -24,17 +25,17 @@ function M.get_target()
     local stop = math.max(srow, erow)
     local lines = vim.api.nvim_buf_get_lines(bufnr, start - 1, stop, true)
     vim.api.nvim_input("<Esc>")
-    return { bufnr = bufnr, kind = "replace", start = start, stop = stop, original = lines }
+    return { bufnr = bufnr, changedtick = tick, kind = "replace", start = start, stop = stop, original = lines }
   end
 
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
   local range = lsp_ctx.enclosing_node_range(bufnr, lnum)
   if range then
     local lines = vim.api.nvim_buf_get_lines(bufnr, range.start - 1, range["end"], true)
-    return { bufnr = bufnr, kind = "replace", start = range.start, stop = range["end"], original = lines }
+    return { bufnr = bufnr, changedtick = tick, kind = "replace", start = range.start, stop = range["end"], original = lines }
   end
 
-  return { bufnr = bufnr, kind = "insert", start = lnum, stop = lnum - 1, original = {} }
+  return { bufnr = bufnr, changedtick = tick, kind = "insert", start = lnum, stop = lnum - 1, original = {} }
 end
 
 -- ============================================================================
@@ -101,10 +102,41 @@ local function apply_insert(target, new_lines)
   vim.notify(string.format("Inserted %d lines above line %d", #new_lines, target.start), vim.log.levels.INFO)
 end
 
+local function verify_apply_policy(target, opts)
+  opts = opts or {}
+  if not opts.origin then
+    return true, nil
+  end
+  local ok_p, policy = pcall(require, "coach.policy")
+  if not ok_p or not policy.authorize_reopen then
+    return true, nil
+  end
+  local auth = policy.authorize_reopen(opts.origin, {
+    check_tick = true,
+    check_current_root = true,
+    float_buf = opts.float_buf,
+  })
+  if not auth.allowed then
+    vim.notify("AI apply blocked by policy: " .. tostring(auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    return false, auth.reason
+  end
+  if target and type(target.changedtick) == "number" and target.bufnr and vim.api.nvim_buf_is_valid(target.bufnr) then
+    if vim.api.nvim_buf_get_changedtick(target.bufnr) ~= target.changedtick then
+      vim.notify("AI apply blocked: target buffer changed since request.", vim.log.levels.WARN, { title = "AI Policy" })
+      return false, "target_changed"
+    end
+  end
+  return true, nil
+end
+
 --- Preview proposed lines against the target with a unified diff float.
 --- Keys: a = apply, y = yank proposed, q/<Esc> = close.
 function M.preview(target, proposed_lines, opts)
   opts = opts or {}
+  local ok_pre, pre_err = verify_apply_policy(target, opts)
+  if not ok_pre then
+    return false, pre_err
+  end
   local title = opts.title or " AI Apply "
   local filetype = opts.filetype or vim.bo[target.bufnr].filetype
 
@@ -120,7 +152,8 @@ function M.preview(target, proposed_lines, opts)
   vim.list_extend(lines, diff_lines)
   vim.list_extend(lines, { "", "---", "**`a`** apply | **`y`** yank | **`q`** close" })
 
-  ui.create_floating_window(lines, {
+  local preview_buf, preview_win
+  preview_buf, preview_win = ui.create_floating_window(lines, {
     title = title,
     filetype = "diff",
     extra_keymaps = {
@@ -128,6 +161,13 @@ function M.preview(target, proposed_lines, opts)
         key = "a",
         desc = "Apply",
         action = function()
+          local ok_now = verify_apply_policy(target, { origin = opts.origin, float_buf = preview_buf })
+          if not ok_now then
+            if preview_win and vim.api.nvim_win_is_valid(preview_win) then
+              vim.api.nvim_win_close(preview_win, true)
+            end
+            return
+          end
           if target.kind == "replace" then
             apply_replace(target, proposed_lines)
           else
@@ -139,18 +179,27 @@ function M.preview(target, proposed_lines, opts)
         key = "y",
         desc = "Yank proposed",
         action = function()
+          local ok_now = verify_apply_policy(target, { origin = opts.origin, float_buf = preview_buf })
+          if not ok_now then
+            return
+          end
           vim.fn.setreg("+", table.concat(proposed_lines, "\n"))
           vim.notify("Proposed code yanked to +", vim.log.levels.INFO)
         end,
       },
     },
   })
+  return true, nil
 end
 
 --- Route an AI response into the right apply flow for a target.
 --- kind "new" opens a scratch buffer instead (e.g. unit tests).
 function M.offer(target, text, opts)
   opts = opts or {}
+  local ok_pre, pre_err = verify_apply_policy(target, opts)
+  if not ok_pre then
+    return false, pre_err
+  end
   local blocks = M.code_blocks(text)
 
   if opts.open_buffer or target.kind == "new" then

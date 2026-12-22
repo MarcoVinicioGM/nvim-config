@@ -279,6 +279,26 @@ function M.set_mode(mode, opts)
     close_study_episodes_for_work_switch(target_root, now)
   end
 
+  -- Cancel any in-flight AI requests on mode change (prevents mid-stream leaks).
+  local loaded_ai = package.loaded["config.ai"]
+  if type(loaded_ai) == "table" then
+    if target_root and loaded_ai.cancel_for_root then
+      pcall(loaded_ai.cancel_for_root, target_root, "mode_changed:" .. mode)
+    elseif loaded_ai.cancel_all then
+      pcall(loaded_ai.cancel_all, "mode_changed:" .. mode)
+    end
+  end
+
+  -- When entering study mode, scrub cached work UI buffers so reopen cannot leak work answers.
+  if mode == "study" then
+    for _, mod_name in ipairs({ "ai-tools", "mentor-rag", "coach.csharp_docs_internal" }) do
+      local mod = package.loaded[mod_name]
+      if type(mod) == "table" and mod.clear_cached_output then
+        pcall(mod.clear_cached_output, "mode_changed:study")
+      end
+    end
+  end
+
   return mode
 end
 
@@ -911,6 +931,7 @@ function M.reduce(ep, action, opts)
       request_id = req_id,
       level = lvl,
       mode = auth.mode,
+      origin = action.origin or opts.origin,
       status = "pending",
       disclosed = false,
       policy_version = policy.get_policy_version(),
@@ -952,6 +973,20 @@ function M.reduce(ep, action, opts)
         episode = ep,
         events = emitted,
       }
+    end
+    if req.origin ~= nil then
+      local ok_o, oerr = policy.verify_origin(req.origin)
+      if not ok_o then
+        req.status = "cancelled"
+        return {
+          status = "origin_drift",
+          changed = false,
+          denied = true,
+          reason = oerr or "origin_drift",
+          episode = ep,
+          events = emitted,
+        }
+      end
     end
     mark_cb_seen()
     local tok = action.token
@@ -999,6 +1034,20 @@ function M.reduce(ep, action, opts)
         episode = ep,
         events = emitted,
       }
+    end
+    if req.origin ~= nil then
+      local ok_o, oerr = policy.verify_origin(req.origin)
+      if not ok_o then
+        req.status = "cancelled"
+        return {
+          status = "origin_drift",
+          changed = false,
+          denied = true,
+          reason = oerr or "origin_drift",
+          episode = ep,
+          events = emitted,
+        }
+      end
     end
     mark_cb_seen()
     req.status = "completed"
@@ -1581,10 +1630,26 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
     return nil
   end
 
+  local bound_origin = opts.origin
+  if bound_origin == nil then
+    local has_buf_name = type(ep.bufnr) == "number"
+      and ep.bufnr > 0
+      and vim
+      and vim.api
+      and vim.api.nvim_buf_is_valid(ep.bufnr)
+      and vim.api.nvim_buf_get_name(ep.bufnr) ~= ""
+    if has_buf_name or (type(ep.project_root) == "string" and ep.project_root ~= "") or (type(ep.canonical_root) == "string" and ep.canonical_root ~= "") then
+      bound_origin = policy.capture_origin({
+        bufnr = has_buf_name and ep.bufnr or nil,
+        path = ep.project_root or ep.canonical_root,
+      })
+    end
+  end
+
   local model_tier = opts.model or "flash"
   local endpoint = opts.endpoint or policy.get_setting("AI_API_BASE") or "https://openrouter.ai/api/v1"
   local cache_opts = {
-    canonical_root = ep.canonical_root or ep.project_root,
+    canonical_root = (bound_origin and bound_origin.canonical_root) or ep.canonical_root or ep.project_root,
     policy_version = policy.get_policy_version(),
     endpoint = endpoint,
     model = model_tier,
@@ -1597,7 +1662,7 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
       type = "cache_hit",
       level = lvl,
       mode = opts.mode,
-      origin = opts.origin,
+      origin = bound_origin,
       enforce_attempt_gate = opts.enforce_attempt_gate,
       require_confirmation = (opts.require_confirmation ~= false) and (lvl == 5),
       confirmed = opts.confirmed,
@@ -1617,7 +1682,7 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
     type = "request_reveal",
     level = lvl,
     mode = opts.mode,
-    origin = opts.origin,
+    origin = bound_origin,
     enforce_attempt_gate = opts.enforce_attempt_gate,
     require_confirmation = (opts.require_confirmation ~= false) and (lvl == 5),
     confirmed = opts.confirmed,
@@ -1672,7 +1737,7 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
     model = model_tier,
     system = system_prompt,
     prompt = user_prompt,
-    origin = opts.origin,
+    origin = bound_origin,
     temperature = 0.2,
     max_tokens = 900,
     stream = opts.stream ~= false,

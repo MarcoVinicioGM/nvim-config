@@ -27,14 +27,40 @@ return {
 
       local state = {
         last_result = nil,
+        last_origin = nil,
         request_id = 0,
         show_table = true,
         session_cache = {},
         session_cache_order = {},
+        active_handle = nil,
       }
 
       local buf_mgr = ui.create_buffer_manager("CSharpDocs")
       local win_mgr = ui.create_window_manager(buf_mgr)
+
+      local function scrub_output(reason)
+        state.request_id = state.request_id + 1
+        if state.active_handle and type(state.active_handle.cancel) == "function" then
+          local h = state.active_handle
+          state.active_handle = nil
+          pcall(h.cancel, reason or "scrubbed")
+        end
+        state.last_result = nil
+        state.last_origin = nil
+        win_mgr.close()
+        if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
+          vim.bo[buf_mgr.buf_id].modifiable = true
+          vim.api.nvim_buf_set_lines(buf_mgr.buf_id, 0, -1, false, {})
+          vim.bo[buf_mgr.buf_id].modifiable = false
+        end
+      end
+
+      local function verify_live_ai_display(origin)
+        return policy.authorize_reopen(origin, {
+          check_current_root = true,
+          float_buf = buf_mgr.buf_id,
+        })
+      end
 
       -- ==================== BOUNDED SESSION CACHE (IN-MEMORY ONLY, ZERO DISK CANARIES) ====================
       local SessionCache = {}
@@ -92,6 +118,20 @@ return {
             { title = "C# Docs" }
           )
           return false, auth.reason
+        end
+        -- Record docs disclosure through the shared reducer if an active episode exists at cursor.
+        if type(origin) == "table" and type(origin.bufnr) == "number" and vim.api.nvim_buf_is_valid(origin.bufnr) then
+          local ok_lad, ladder = pcall(require, "coach.ladder")
+          if ok_lad and ladder.find_episode_at and ladder.reduce then
+            local lnum = 0
+            if vim.api.nvim_get_current_buf() == origin.bufnr then
+              lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+            end
+            local ep = ladder.find_episode_at(origin.bufnr, lnum, 1)
+            if ep then
+              pcall(ladder.reduce, ep, { type = "disclose_docs", origin = origin })
+            end
+          end
         end
         vim.ui.open(auth.url)
         return true, nil
@@ -276,15 +316,31 @@ return {
       end
 
       local function show_ai_docs(data, verified_url, origin)
+        local live = verify_live_ai_display(origin)
+        if not live.allowed then
+          scrub_output(live.reason)
+          vim.notify(
+            "C# Docs AI display blocked by policy (" .. tostring(live.reason) .. ")",
+            vim.log.levels.WARN,
+            { title = "C# Docs" }
+          )
+          return false, live.reason
+        end
         -- Suppress model-provided sourceUrl completely; only verified static catalog URL is permitted.
         local safe_url = (verified_url and policy.authorize_open_url(verified_url, { origin = origin }).allowed)
             and verified_url
           or nil
+        state.last_origin = origin
         local lines = format_result(data, safe_url)
         render_window(lines, " C# Smart Docs (Expanded) ", " d open doc | t toggle table | q close ", {
           {
             key = "t",
             action = function()
+              local live_t = verify_live_ai_display(origin)
+              if not live_t.allowed then
+                scrub_output(live_t.reason)
+                return
+              end
               state.show_table = not state.show_table
               show_ai_docs(data, safe_url, origin)
             end,
@@ -298,6 +354,7 @@ return {
             desc = "Open Official Doc",
           },
         })
+        return true, nil
       end
 
       -- ==================== POLICY-GATED OPT-IN AI EXPANSION ====================
@@ -309,8 +366,11 @@ return {
           return false, "stale_request"
         end
 
-        local auth = policy.authorize_ai_request({
-          origin = origin,
+        local bound_origin = origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+        local auth = policy.authorize_entrypoint({
+          origin = bound_origin,
+          action = "docs_expand",
+          model = config.ai_model,
           endpoint_path = "/chat/completions",
         })
         if not auth.allowed then
@@ -325,10 +385,25 @@ return {
           return false, auth.reason
         end
 
+        local live_pre = verify_live_ai_display(auth.origin)
+        if not live_pre.allowed then
+          scrub_output(live_pre.reason)
+          if on_done then
+            on_done(nil, live_pre.reason)
+          end
+          return false, live_pre.reason
+        end
+
         local cached = SessionCache.get(auth.origin, symbol)
         if cached then
           state.last_result = cached
-          show_ai_docs(cached, learn_url, auth.origin)
+          local shown, serr = show_ai_docs(cached, learn_url, auth.origin)
+          if not shown then
+            if on_done then
+              on_done(nil, serr)
+            end
+            return false, serr
+          end
           if on_done then
             on_done(cached, nil)
           end
@@ -359,7 +434,13 @@ Return ONLY valid JSON (no markdown fences) with this structure:
           context_text or "unknown"
         )
 
-        ai.call_ai({
+        if state.active_handle and type(state.active_handle.cancel) == "function" then
+          local prev = state.active_handle
+          state.active_handle = nil
+          pcall(prev.cancel, "superseded")
+        end
+
+        state.active_handle = ai.call_ai({
           origin = auth.origin,
           model = config.ai_model,
           prompt = prompt,
@@ -369,16 +450,18 @@ Return ONLY valid JSON (no markdown fences) with this structure:
           operation = "C# Docs Expand: " .. symbol,
           show_notification = false,
           callback = function(data, err)
+            state.active_handle = nil
             if rid ~= nil and rid ~= state.request_id then
               if on_done then
                 on_done(nil, "stale_request")
               end
               return
             end
-            local ok_orig, drift_err = policy.verify_origin(auth.origin)
-            if not ok_orig then
+            local live_post = verify_live_ai_display(auth.origin)
+            if not live_post.allowed then
+              scrub_output(live_post.reason)
               if on_done then
-                on_done(nil, drift_err or "origin_drift")
+                on_done(nil, live_post.reason)
               end
               return
             end
@@ -418,12 +501,17 @@ Return ONLY valid JSON (no markdown fences) with this structure:
           or (hover_text and ("Hover: " .. hover_text) or nil)
 
         local cached = SessionCache.get(origin, symbol)
-        if cached and policy.authorize_ai_request({ origin = origin }).allowed then
+        if
+          cached
+          and policy.authorize_entrypoint({ origin = origin, action = "docs_expand", model = config.ai_model }).allowed
+          and verify_live_ai_display(origin).allowed
+        then
           state.last_result = cached
           show_ai_docs(cached, learn_url, origin)
           return
         end
 
+        local can_expand = origin and origin.root_class == "personal" and origin.mode == "work"
         local lines = {
           "# " .. symbol .. " — Official Docs (Local Hover + Verified Catalog)",
           "",
@@ -448,13 +536,17 @@ Return ONLY valid JSON (no markdown fences) with this structure:
         else
           table.insert(lines, "_No LSP hover available (attach Roslyn LSP for local hover info)._")
         end
+        local key_line = can_expand
+            and "**Keys:** `d` Open verified catalog doc | `e` Expand with AI (personal work only) | `q` Close"
+          or "**Keys:** `d` Open verified catalog doc | `q` Close"
+        local footer = can_expand and " d open doc | e AI expand | q close " or " d open doc | q close "
         vim.list_extend(lines, {
           "",
           "---",
-          "**Keys:** `d` Open verified catalog doc | `e` Expand with AI (personal work only) | `q` Close",
+          key_line,
         })
 
-        render_window(lines, " C# Docs (LSP-first, $0) ", " d open doc | e AI expand | q close ", {
+        render_window(lines, " C# Docs (LSP-first, $0) ", footer, {
           {
             key = "d",
             action = function()
@@ -493,6 +585,10 @@ Return ONLY valid JSON (no markdown fences) with this structure:
           if not ok_orig then
             return
           end
+          local cur_origin = policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+          if origin.canonical_root and cur_origin.canonical_root ~= origin.canonical_root then
+            return
+          end
           show_lsp_first_docs(symbol, type_name, hover_text, rid, origin)
         end)
       end
@@ -512,7 +608,18 @@ Return ONLY valid JSON (no markdown fences) with this structure:
         open_verified_url = open_verified_url,
         fetch_ai_docs = fetch_ai_docs,
         fetch_docs = fetch_docs,
+        show_lsp_first_docs = show_lsp_first_docs,
         clear_cache = SessionCache.clear,
+        clear_cached_output = scrub_output,
+        get_buffer_lines = function()
+          if not (buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id)) then
+            return {}
+          end
+          return vim.api.nvim_buf_get_lines(buf_mgr.buf_id, 0, -1, false)
+        end,
+        is_window_open = function()
+          return win_mgr.get() ~= nil
+        end,
         get_legacy_cache_dir = function()
           return config.legacy_cache_dir
         end,

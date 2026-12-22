@@ -1415,6 +1415,9 @@ function M.classify_origin(opts)
   elseif root_override == "work" then
     -- Explicit per-root session override on an already-authorized personal root.
     effective_mode = "work"
+  elseif state.session_mode_override == "study" then
+    -- Session-wide study override tightens policy (never expands unknown/employer/study-marked roots).
+    effective_mode = "study"
   end
 
   -- Explicit per-call study tightening (never inherit stale global detected_mode from another root).
@@ -1608,10 +1611,28 @@ function M.authorize_disclosure(ep, target_level, opts)
   if mode ~= "study" and mode ~= "work" then
     if type(opts.origin) == "table" and (opts.origin.mode == "study" or opts.origin.mode == "work") then
       mode = opts.origin.mode
-    elseif ep.mode == "study" or ep.mode == "work" then
-      mode = ep.mode
     else
-      mode = M.resolve_mode({ bufnr = ep.bufnr, path = ep.project_root })
+      local has_real_location = (type(ep.project_root) == "string" and ep.project_root ~= "")
+        or (type(ep.canonical_root) == "string" and ep.canonical_root ~= "")
+        or (type(ep.bufnr) == "number" and resolve_buf_path(ep.bufnr) ~= nil)
+      if has_real_location then
+        local live_mode = M.resolve_mode({
+          bufnr = ep.bufnr,
+          path = ep.project_root or ep.canonical_root,
+        })
+        -- Live policy can always tighten a cached work episode to study; never trust stale ep.mode="work".
+        if live_mode == "study" or ep.mode == "study" then
+          mode = "study"
+        else
+          mode = live_mode
+        end
+      elseif state.session_mode_override == "study" then
+        mode = "study"
+      elseif ep.mode == "study" or ep.mode == "work" then
+        mode = ep.mode
+      else
+        mode = M.resolve_mode({ bufnr = ep.bufnr, path = ep.project_root })
+      end
     end
   end
 
@@ -2207,6 +2228,179 @@ function M.authorize_ai_request(opts)
     bill_paid = dest.bill_paid,
     force_local_model = dest.force_local_model,
   }
+end
+
+local function is_floating_win(win)
+  if not (vim and vim.api and vim.api.nvim_win_is_valid and vim.api.nvim_win_is_valid(win)) then
+    return false
+  end
+  local ok, cfg = pcall(vim.api.nvim_win_get_config, win)
+  return ok and type(cfg) == "table" and type(cfg.relative) == "string" and cfg.relative ~= ""
+end
+
+local function resolve_active_editor_bufnr(float_buf)
+  if not (vim and vim.api) then
+    return nil
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local cur_is_float = is_floating_win(cur_win) or (float_buf ~= nil and cur_buf == float_buf)
+  if not cur_is_float then
+    return cur_buf
+  end
+  -- When focused inside a floating output/card window, inspect the underlying non-floating editor window.
+  if vim.fn and vim.fn.winnr and vim.fn.win_getid then
+    local ok_p, prev_nr = pcall(vim.fn.winnr, "#")
+    if ok_p and type(prev_nr) == "number" and prev_nr > 0 then
+      local prev_win = vim.fn.win_getid(prev_nr)
+      if prev_win and prev_win > 0 and vim.api.nvim_win_is_valid(prev_win) and not is_floating_win(prev_win) then
+        local b = vim.api.nvim_win_get_buf(prev_win)
+        if b ~= float_buf then
+          return b
+        end
+      end
+    end
+  end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if not is_floating_win(win) then
+      local b = vim.api.nvim_win_get_buf(win)
+      if b ~= float_buf then
+        return b
+      end
+    end
+  end
+  return cur_buf
+end
+
+--- Unified entrypoint gate for AI tools, mentor actions, docs expansion, follow-ups, and direct L5 escape.
+--- Binds/verifies origin, denies unknown/employer/unresolved roots, and blocks study mode (even without findings).
+function M.authorize_entrypoint(opts)
+  M.load_settings()
+  M.load_policy_file()
+  opts = opts or {}
+
+  local origin, oerr = resolve_or_verify_origin(opts)
+  if not origin then
+    return {
+      allowed = false,
+      reason = oerr or "origin_drift",
+      message = "Action cancelled: origin or policy drifted (" .. tostring(oerr or "origin_drift") .. ").",
+      origin = nil,
+    }
+  end
+
+  if origin.root_class ~= "personal" then
+    local reason = "denied_origin:" .. tostring(origin.root_class or "unknown")
+    return {
+      allowed = false,
+      reason = reason,
+      message = "Action blocked by policy (" .. reason .. ").",
+      origin = origin,
+    }
+  end
+
+  if origin.mode == "study" then
+    return {
+      allowed = false,
+      reason = "denied_study_mode",
+      redirect_to_card = true,
+      message = STUDY_REFUSAL_MSG,
+      origin = origin,
+    }
+  end
+
+  if opts.require_ai == false then
+    return {
+      allowed = true,
+      origin = origin,
+    }
+  end
+
+  return M.authorize_ai_request({
+    origin = origin,
+    api_base = opts.api_base,
+    model = opts.model,
+    endpoint_path = opts.endpoint_path or "/chat/completions",
+    check_tick = opts.check_tick,
+  })
+end
+
+--- Unified display / stream / reopen / follow-up / apply gate.
+--- Re-verifies the bound origin AND ensures the active editor root has not switched or entered study mode.
+function M.authorize_reopen(cached_origin, opts)
+  M.load_policy_file()
+  opts = opts or {}
+
+  if type(cached_origin) ~= "table" then
+    return { allowed = false, reason = "missing_origin", message = "No bound origin for cached output." }
+  end
+
+  local ok_orig, oerr = M.verify_origin(cached_origin, { check_tick = opts.check_tick })
+  if not ok_orig then
+    return {
+      allowed = false,
+      reason = oerr or "origin_drift",
+      message = "Cached output invalidated (" .. tostring(oerr or "origin_drift") .. ").",
+    }
+  end
+
+  if cached_origin.root_class ~= "personal" then
+    return {
+      allowed = false,
+      reason = "denied_origin:" .. tostring(cached_origin.root_class or "unknown"),
+      message = "Cached output blocked for non-personal origin.",
+    }
+  end
+
+  if not opts.allow_study and cached_origin.mode == "study" then
+    return {
+      allowed = false,
+      reason = "denied_study_mode",
+      message = STUDY_REFUSAL_MSG,
+    }
+  end
+
+  if opts.check_current_root ~= false then
+    local cur_origin = opts.current_origin
+    if not cur_origin then
+      local active_buf = opts.current_bufnr
+      if active_buf == nil then
+        active_buf = resolve_active_editor_bufnr(opts.float_buf)
+      end
+      if type(active_buf) == "number" and vim and vim.api and vim.api.nvim_buf_is_valid(active_buf) then
+        local active_name = vim.api.nvim_buf_get_name(active_buf)
+        if active_name ~= "" or cached_origin.bufnr ~= nil then
+          cur_origin = M.capture_origin({ bufnr = active_buf })
+        end
+      end
+    end
+
+    if type(cur_origin) == "table" then
+      if cur_origin.root_class ~= "personal" then
+        return {
+          allowed = false,
+          reason = "denied_origin:" .. tostring(cur_origin.root_class or "unknown"),
+          message = "Active buffer root is not an authorized personal root.",
+        }
+      end
+      if not opts.allow_study and cur_origin.mode == "study" then
+        return {
+          allowed = false,
+          reason = "denied_study_mode",
+          message = STUDY_REFUSAL_MSG,
+        }
+      end
+      if cached_origin.canonical_root and cur_origin.canonical_root ~= cached_origin.canonical_root then
+        return {
+          allowed = false,
+          reason = "origin_root_switched",
+          message = "Active project root changed; cached output from another root is unavailable.",
+        }
+      end
+    end
+  end
+
+  return { allowed = true, origin = cached_origin }
 end
 
 --- Gate any Study Studio bridge HTTP request in coach/bridge.lua before HTTP.

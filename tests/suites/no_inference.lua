@@ -477,6 +477,13 @@ M.tests = {
     name = "mentor_rag_tfidf_only_no_rerank_or_triage",
     fn = function(ctx)
       local A = ctx.assert
+      local policy = require("coach.policy")
+      policy.reset()
+      local root = make_personal_root(ctx, "mentor")
+      policy.set_personal_roots({ root })
+      local orig_key = vim.env.OPENROUTER_API_KEY
+      vim.env.OPENROUTER_API_KEY = "sk-or-noinf-mentor"
+
       -- Write a minimal synthetic TF-IDF index into isolated stdpath("data").
       local idx_path = vim.fs.joinpath(vim.fn.stdpath("data"), "mentor-rag-index.json")
       local synthetic_index = {
@@ -498,7 +505,11 @@ M.tests = {
       package.loaded["mentor-rag"] = nil
       local mentor = require("mentor-rag")
 
+      local file = vim.fs.joinpath(root, "MentorTarget.txt")
+      write_file(file, "class MentorTarget { void Run() {} }\n")
       local buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_name(buf, file)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "class MentorTarget { void Run() {} }" })
       vim.api.nvim_set_current_buf(buf)
       local ns = vim.api.nvim_create_namespace("NoInfMentorTest")
       vim.diagnostic.set(ns, buf, {
@@ -526,6 +537,7 @@ M.tests = {
         A.eq(#spies.timer_starts, 0, "mentor must start zero timers")
       end)
 
+      vim.env.OPENROUTER_API_KEY = orig_key
       vim.api.nvim_buf_delete(buf, { force = true })
     end,
   },

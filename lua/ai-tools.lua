@@ -8,24 +8,117 @@ local policy = require("coach.policy")
 -- ==================== STATE ====================
 local buf_mgr = ui.create_buffer_manager("AI-Tools")
 local win_mgr = ui.create_window_manager(buf_mgr)
-local last_model = "flash"
-local last_context = nil -- { target, filetype, errors }
+local state = {
+  last_model = "flash",
+  last_context = nil, -- { target, filetype, errors }
+  last_result = nil, -- { origin, model, title, text, max_tokens, target, open_buffer, filetype }
+  request_id = 0,
+  active_handle = nil,
+}
+
+local function scrub_output(reason)
+  state.request_id = state.request_id + 1
+  if state.active_handle and type(state.active_handle.cancel) == "function" then
+    local h = state.active_handle
+    state.active_handle = nil
+    pcall(h.cancel, reason or "scrubbed")
+  end
+  state.last_result = nil
+  state.last_context = nil
+  win_mgr.close()
+  if buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id) then
+    vim.bo[buf_mgr.buf_id].modifiable = true
+    vim.api.nvim_buf_set_lines(buf_mgr.buf_id, 0, -1, false, {})
+    vim.bo[buf_mgr.buf_id].modifiable = false
+  end
+end
+
+function M.clear_cached_output(reason)
+  scrub_output(reason)
+end
+
+function M.reset_state_for_tests()
+  scrub_output("test_reset")
+  state.last_model = "flash"
+  state.request_id = 0
+end
+
+local function redirect_study_to_card(origin)
+  local bufnr = origin and origin.bufnr
+  if type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr) then
+    local ok_lad, ladder = pcall(require, "coach.ladder")
+    local ok_ui, coach_ui = pcall(require, "coach.ui")
+    if ok_lad and ok_ui and ladder.find_episode_at and coach_ui.open_card then
+      local lnum = 0
+      if vim.api.nvim_get_current_buf() == bufnr then
+        lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+      end
+      local ep = ladder.find_episode_at(bufnr, lnum, 1)
+      if ep then
+        coach_ui.open_card(ep)
+        return
+      end
+    end
+  end
+  vim.notify(policy.STUDY_REFUSAL_MSG, vim.log.levels.WARN, { title = "Coach Study Policy" })
+end
+
+local function authorize_or_block(origin, action_label, opts)
+  opts = opts or {}
+  local auth = policy.authorize_entrypoint({
+    origin = origin,
+    action = action_label,
+    model = opts.model,
+    api_base = opts.api_base,
+    check_tick = opts.check_tick,
+  })
+  if not auth.allowed then
+    if auth.redirect_to_card then
+      redirect_study_to_card(origin)
+    else
+      vim.notify(
+        "AI request blocked by policy: " .. tostring(auth.reason),
+        vim.log.levels.WARN,
+        { title = "AI Policy" }
+      )
+    end
+    return nil, auth.reason
+  end
+  return auth, nil
+end
+
+local function verify_live_display(origin, check_tick)
+  return policy.authorize_reopen(origin, {
+    check_tick = check_tick == true,
+    check_current_root = true,
+    float_buf = buf_mgr.buf_id,
+  })
+end
 
 -- ==================== STREAMING RENDER ====================
 -- Reasoning models (the "deep" tier) emit thinking tokens before the answer.
 -- They render as a dim blockquote so the wait is visible progress, and get
 -- replaced by the answer the moment content starts arriving.
-local function render_streaming(title_suffix, on_done)
+local function render_streaming(title_suffix, rid, origin)
   local buf = buf_mgr.get()
+  vim.bo[buf].modifiable = true
   buf_mgr.clear()
   buf_mgr.set_filetype("markdown")
-  vim.bo[buf].modifiable = true
 
   local win = win_mgr.show({ title = " AI: " .. title_suffix .. " ", footer = " streaming… " })
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "…" })
+  vim.bo[buf].modifiable = false
   local content_started = false
 
   local function write(lines)
+    if rid ~= state.request_id then
+      return
+    end
+    local live = verify_live_display(origin, false)
+    if not live.allowed then
+      scrub_output(live.reason)
+      return
+    end
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
@@ -37,11 +130,24 @@ local function render_streaming(title_suffix, on_done)
     vim.bo[buf].modifiable = false
   end
 
-  return function(delta, full_text)
+  return function(_delta, full_text)
+    if rid ~= state.request_id then
+      return
+    end
+    local live = verify_live_display(origin, false)
+    if not live.allowed then
+      scrub_output(live.reason)
+      return
+    end
     content_started = true
     write(vim.split(full_text, "\n"))
   end, function() end, function(reasoning_full)
-    if content_started then
+    if content_started or rid ~= state.request_id then
+      return
+    end
+    local live = verify_live_display(origin, false)
+    if not live.allowed then
+      scrub_output(live.reason)
       return
     end
     local lines = { "> 💭 thinking…" }
@@ -53,8 +159,16 @@ local function render_streaming(title_suffix, on_done)
 end
 
 -- ==================== RESULT WINDOW ====================
-local function show_result(model_name, title_suffix, text, usage, req_opts)
+local function show_result(model_name, title_suffix, text, _usage, req_opts)
   req_opts = req_opts or {}
+  local origin = req_opts.origin
+  local live = verify_live_display(origin, false)
+  if not live.allowed then
+    scrub_output(live.reason)
+    vim.notify("AI display blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    return false, live.reason
+  end
+
   local buf = buf_mgr.get()
   vim.bo[buf].modifiable = true
   buf_mgr.set_lines(vim.split(text, "\n"))
@@ -69,12 +183,32 @@ local function show_result(model_name, title_suffix, text, usage, req_opts)
         key = "a",
         desc = "Ask Follow-up",
         action = function()
+          local pre_live = verify_live_display(origin, false)
+          if not pre_live.allowed then
+            scrub_output(pre_live.reason)
+            vim.notify(
+              "AI follow-up blocked by policy: " .. tostring(pre_live.reason),
+              vim.log.levels.WARN,
+              { title = "AI Policy" }
+            )
+            return
+          end
           vim.ui.input({ prompt = "Follow-up: " }, function(input)
             if not input or input == "" then
               return
             end
+            local post_live = verify_live_display(origin, false)
+            if not post_live.allowed then
+              scrub_output(post_live.reason)
+              vim.notify(
+                "AI follow-up cancelled by policy: " .. tostring(post_live.reason),
+                vim.log.levels.WARN,
+                { title = "AI Policy" }
+              )
+              return
+            end
             M.send_request({
-              origin = req_opts.origin,
+              origin = origin,
               model = model_name,
               prompt = "CONTEXT:\n" .. text .. "\n\nFOLLOW-UP:\n" .. input,
               title = "Follow Up",
@@ -91,32 +225,60 @@ local function show_result(model_name, title_suffix, text, usage, req_opts)
         key = "r",
         desc = "Apply first code block",
         action = function()
-          local target = req_opts.target or (last_context and last_context.target) or apply.get_target()
+          local apply_live = verify_live_display(origin, true)
+          if not apply_live.allowed then
+            scrub_output(apply_live.reason)
+            vim.notify(
+              "AI apply blocked by policy: " .. tostring(apply_live.reason),
+              vim.log.levels.WARN,
+              { title = "AI Policy" }
+            )
+            return
+          end
+          local target = req_opts.target or (state.last_context and state.last_context.target)
+          if not target or (origin and target.bufnr ~= origin.bufnr) then
+            vim.notify("AI apply blocked: target no longer matches request origin.", vim.log.levels.WARN, { title = "AI Policy" })
+            return
+          end
           apply.offer(target, text, {
             open_buffer = req_opts.open_buffer,
             filetype = req_opts.filetype,
+            origin = origin,
+            float_buf = buf_mgr.buf_id,
           })
         end,
       },
     },
   })
+  return true, nil
 end
 
 -- ==================== REQUEST ====================
--- req = { prompt, system, model, title, temperature, max_tokens, target, open_buffer, filetype, origin }
+-- req = { prompt, system, model, title, temperature, max_tokens, target, open_buffer, filetype, origin, episode }
 function M.send_request(req)
+  req = req or {}
   local origin = req.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
-  local auth = policy.authorize_ai_request({ origin = origin, model = req.model })
-  if not auth.allowed then
-    vim.notify("AI request blocked by policy: " .. tostring(auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
-    return false, auth.reason
+  local auth, deny_reason = authorize_or_block(origin, req.title or "AI", {
+    model = req.model,
+    check_tick = req.check_tick,
+  })
+  if not auth then
+    return false, deny_reason
   end
 
-  last_model = req.model or last_model
+  if state.active_handle and type(state.active_handle.cancel) == "function" then
+    local prev = state.active_handle
+    state.active_handle = nil
+    pcall(prev.cancel, "superseded")
+  end
 
-  local on_delta, on_finish, on_reasoning = render_streaming(req.title or "Response")
+  state.last_model = req.model or state.last_model
+  state.request_id = state.request_id + 1
+  local rid = state.request_id
 
-  ai.call_ai({
+  local on_delta, on_finish, on_reasoning = render_streaming(req.title or "Response", rid, origin)
+
+  local handle = ai.call_ai({
     origin = origin,
     model = req.model,
     prompt = req.prompt,
@@ -127,18 +289,56 @@ function M.send_request(req)
     stream = true,
     on_delta = on_delta,
     on_reasoning = on_reasoning,
-    callback = function(data, error, usage)
-      if error then
+    callback = function(data, err, usage)
+      if rid ~= state.request_id then
+        return
+      end
+      state.active_handle = nil
+
+      local live = verify_live_display(origin, false)
+      if not live.allowed then
+        scrub_output(live.reason)
+        return
+      end
+
+      if err then
         on_finish()
+        if type(err) == "string" and (err:find("cancelled", 1, true) or err:find("blocked by policy", 1, true)) then
+          scrub_output(err)
+          return
+        end
         vim.bo[buf_mgr.get()].modifiable = true
-        buf_mgr.set_lines({ "**Error**: " .. error })
+        buf_mgr.set_lines({ "**Error**: " .. tostring(err) })
         buf_mgr.set_filetype("markdown")
         vim.bo[buf_mgr.get()].modifiable = false
         win_mgr.show({ title = " AI Error " })
         return
       end
+
       on_finish()
-      show_result(req.model or last_model, req.title, data.text, usage, {
+      local text = (data and data.text) or ""
+      if req.episode and text ~= "" then
+        local ok_lad, ladder = pcall(require, "coach.ladder")
+        if ok_lad and ladder.reduce then
+          pcall(ladder.reduce, req.episode, {
+            type = "disclose_solution",
+            mode = origin.mode,
+            origin = origin,
+          })
+        end
+      end
+
+      state.last_result = {
+        origin = origin,
+        model = req.model or state.last_model,
+        title = req.title,
+        text = text,
+        max_tokens = req.max_tokens,
+        target = req.target,
+        open_buffer = req.open_buffer,
+        filetype = req.filetype,
+      }
+      show_result(state.last_result.model, req.title, text, usage, {
         max_tokens = req.max_tokens,
         target = req.target,
         open_buffer = req.open_buffer,
@@ -147,6 +347,7 @@ function M.send_request(req)
       })
     end,
   })
+  state.active_handle = handle
   return true, nil
 end
 
@@ -228,41 +429,9 @@ local function gather_context(intent)
   }
 end
 
--- ==================== STUDY-MODE SOCRATIC GUARD (PLAN §4 Rank 9) ====================
--- In study mode on a .cs buffer with an active coach finding at the cursor,
--- <leader>ae and <leader>aw first offer the Coach card ([n] next hint / [a] continue to AI,
--- logging bypassed_ladder = true). Work mode leaves these tools direct.
-local function maybe_socratic_guard(action_label, continue_fn, opts)
-  if opts and opts.skip_socratic_guard then
-    continue_fn()
-    return
-  end
-  if vim.bo.filetype ~= "cs" then
-    continue_fn()
-    return
-  end
-  local ok_lad, ladder = pcall(require, "coach.ladder")
-  local ok_ui, coach_ui = pcall(require, "coach.ui")
-  if not (ok_lad and ok_ui and ladder.get_mode and ladder.find_episode_at and coach_ui.open_guard_card) then
-    continue_fn()
-    return
-  end
-  if ladder.get_mode() ~= "study" then
-    continue_fn()
-    return
-  end
-  local bufnr = vim.api.nvim_get_current_buf()
-  local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local ep = ladder.find_episode_at(bufnr, lnum, 1)
-  if not ep then
-    continue_fn()
-    return
-  end
-  coach_ui.open_guard_card(ep, action_label, continue_fn)
-end
-
 -- M.ask(intent, opts)
--- opts = { model = "...", user_prompt = "...", skip_socratic_guard = bool }
+-- opts = { model = "...", user_prompt = "...", origin = ..., captured_ctx = ..., episode = ... }
+-- Unchecked bypass flags are intentionally unsupported.
 -- Also accepts legacy M.ask(model_name, intent) if second arg is a string.
 function M.ask(intent, opts)
   if type(opts) == "string" then
@@ -272,50 +441,79 @@ function M.ask(intent, opts)
   end
   opts = opts or {}
 
-  -- General question: no buffer context, no apply flow.
+  -- Bind origin synchronously BEFORE any input/LSP callback.
+  local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+
+  -- General question: still strictly routed through the same study/origin policy.
   if intent == "ask_general" then
+    local auth, deny_reason = authorize_or_block(origin, "Question", { model = opts.model or "flash" })
+    if not auth then
+      return false, deny_reason
+    end
     if opts.user_prompt and opts.user_prompt ~= "" then
-      M.send_request({
+      return M.send_request({
+        origin = origin,
         model = opts.model or "flash",
         prompt = opts.user_prompt,
         title = "Question",
         temperature = 0.7,
       })
-      return
     end
     vim.ui.input({ prompt = "Ask AI: " }, function(input)
       if not input or input == "" then
         return
       end
-      M.send_request({ model = opts.model or "flash", prompt = input, title = "Question", temperature = 0.7 })
+      local live = verify_live_display(origin, false)
+      if not live.allowed then
+        vim.notify("AI request cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+        return
+      end
+      M.send_request({
+        origin = origin,
+        model = opts.model or "flash",
+        prompt = input,
+        title = "Question",
+        temperature = 0.7,
+      })
     end)
-    return
+    return true, nil
   end
 
   if intent == "ask_code" then
+    -- Capture context synchronously BEFORE vim.ui.input!
+    local pre_ctx = opts.captured_ctx or gather_context(intent)
+    local auth, deny_reason = authorize_or_block(origin, "Code Question", { model = opts.model or "flash" })
+    if not auth then
+      return false, deny_reason
+    end
+
     local function dispatch_code_question(input)
-      local ctx = gather_context(intent)
-      last_context = ctx
+      local live = verify_live_display(origin, false)
+      if not live.allowed then
+        vim.notify("AI request cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+        return false, live.reason
+      end
+      state.last_context = pre_ctx
       local prompt = string.format(
         "Question: %s\n\nFiletype: %s\nError Context: %s\n\nCode:\n%s",
         input,
-        ctx.filetype,
-        ctx.errors,
-        ctx.code
+        pre_ctx.filetype,
+        pre_ctx.errors,
+        pre_ctx.code
       )
-      M.send_request({
+      return M.send_request({
+        origin = origin,
         model = opts.model or "flash",
         prompt = prompt,
         title = "Code Question",
         temperature = 0.7,
-        target = ctx.target,
-        filetype = ctx.filetype,
+        target = pre_ctx.target,
+        filetype = pre_ctx.filetype,
       })
     end
 
     if opts.user_prompt and opts.user_prompt ~= "" then
-      dispatch_code_question(opts.user_prompt)
-      return
+      return dispatch_code_question(opts.user_prompt)
     end
 
     vim.ui.input({ prompt = "Ask about Code: " }, function(input)
@@ -324,117 +522,133 @@ function M.ask(intent, opts)
       end
       dispatch_code_question(input)
     end)
-    return
+    return true, nil
   end
 
   local spec = INTENTS[intent]
   if not spec then
-    return vim.notify("Unknown intent: " .. tostring(intent), vim.log.levels.ERROR)
+    vim.notify("Unknown intent: " .. tostring(intent), vim.log.levels.ERROR)
+    return false, "unknown_intent"
   end
 
-  local function dispatch_intent()
-    local origin = policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
-    local pre_auth = policy.authorize_ai_request({ origin = origin, model = opts.model or spec.model })
-    if not pre_auth.allowed then
-      vim.notify("AI request blocked by policy: " .. tostring(pre_auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+  -- Capture context & target synchronously BEFORE any async LSP definition lookup!
+  local pre_ctx = opts.captured_ctx or gather_context(intent)
+  local auth, deny_reason = authorize_or_block(origin, spec.title, { model = opts.model or spec.model })
+  if not auth then
+    return false, deny_reason
+  end
+
+  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+    local live = verify_live_display(origin, false)
+    if not live.allowed then
+      vim.notify("AI request cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
       return
     end
-    lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
-      local ok_orig = policy.verify_origin(origin)
-      if not ok_orig then
-        vim.notify("AI request cancelled: buffer origin drifted.", vim.log.levels.WARN, { title = "AI Policy" })
-        return
-      end
-      local ctx = gather_context(intent)
-      last_context = ctx
-      if impl_code then
-        ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
-        vim.notify("Linked context added: " .. source_lbl, vim.log.levels.INFO)
-      end
+    local ctx = {
+      code = pre_ctx.code,
+      errors = pre_ctx.errors,
+      filetype = pre_ctx.filetype,
+      target = pre_ctx.target,
+    }
+    state.last_context = ctx
+    if impl_code and impl_code ~= "" then
+      ctx.code = ctx.code .. "\n\n### Linked Code (" .. tostring(source_lbl or "linked") .. "):\n" .. impl_code
+      vim.notify("Linked context added: " .. tostring(source_lbl or "linked"), vim.log.levels.INFO)
+    end
 
-      local prompt = spec.build(ctx)
-      if opts.user_prompt and opts.user_prompt ~= "" then
-        prompt = prompt .. "\n\nUser request:\n" .. opts.user_prompt
-      end
+    local prompt = spec.build(ctx)
+    if opts.user_prompt and opts.user_prompt ~= "" then
+      prompt = prompt .. "\n\nUser request:\n" .. opts.user_prompt
+    end
 
-      M.send_request({
-        origin = origin,
-        model = opts.model or spec.model,
-        prompt = prompt,
-        title = spec.title,
-        temperature = spec.temperature,
-        max_tokens = spec.max_tokens,
-        target = ctx.target,
-        open_buffer = spec.open_buffer,
-        filetype = ctx.filetype,
-      })
-    end)
-  end
-
-  if intent == "explain" then
-    maybe_socratic_guard("<leader>ae (Explain/Fix)", dispatch_intent, opts)
-    return
-  end
-
-  dispatch_intent()
+    M.send_request({
+      origin = origin,
+      model = opts.model or spec.model,
+      prompt = prompt,
+      title = spec.title,
+      temperature = spec.temperature,
+      max_tokens = spec.max_tokens,
+      target = ctx.target,
+      open_buffer = spec.open_buffer,
+      filetype = ctx.filetype,
+      episode = opts.episode,
+    })
+  end)
+  return true, nil
 end
 
 -- ==================== INSTANT CONTEXT (/ zero-input) ====================
--- <leader>aw: no typing. The model reads your cursor context (function,
--- diagnostics, linked implementation) and tells you what you're working on.
+-- <leader>aw: no typing. Bound to origin & context before async LSP lookup.
 function M.explain_here(opts)
-  local function dispatch_here()
-    local origin = policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
-    local pre_auth = policy.authorize_ai_request({ origin = origin, model = "flash" })
-    if not pre_auth.allowed then
-      vim.notify("AI request blocked by policy: " .. tostring(pre_auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
-      return
-    end
-    lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
-      local ok_orig = policy.verify_origin(origin)
-      if not ok_orig then
-        vim.notify("AI request cancelled: buffer origin drifted.", vim.log.levels.WARN, { title = "AI Policy" })
-        return
-      end
-      local ctx = gather_context("explain")
-      last_context = ctx
-      if impl_code then
-        ctx.code = ctx.code .. "\n\n### Linked Code (" .. source_lbl .. "):\n" .. impl_code
-      end
+  opts = opts or {}
+  local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+  local pre_ctx = opts.captured_ctx or gather_context("explain")
 
-      local prompt
-      if ctx.errors ~= "" then
-        prompt = "I'm stopped on this code with an error. What am I looking at, why is it failing, and what's the likely fix?\n\nFiletype: "
-          .. ctx.filetype
-          .. "\nError: "
-          .. ctx.errors
-          .. "\n\nCode:\n"
-          .. ctx.code
-      else
-        prompt = "What am I working on here? Explain what this code does, how it fits the surrounding file, and anything I should be careful about. Be brief and concrete.\n\nFiletype: "
-          .. ctx.filetype
-          .. "\n\nCode:\n"
-          .. ctx.code
-      end
-
-      M.send_request({
-        origin = origin,
-        model = "flash",
-        prompt = prompt,
-        title = "Here",
-        temperature = 0.1,
-        target = ctx.target,
-        filetype = ctx.filetype,
-      })
-    end)
+  local auth, deny_reason = authorize_or_block(origin, "Here", { model = "flash" })
+  if not auth then
+    return false, deny_reason
   end
 
-  maybe_socratic_guard("<leader>aw (What is this?)", dispatch_here, opts)
+  lsp_ctx.get_implementation_context(function(impl_code, source_lbl)
+    local live = verify_live_display(origin, false)
+    if not live.allowed then
+      vim.notify("AI request cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+      return
+    end
+    local ctx = {
+      code = pre_ctx.code,
+      errors = pre_ctx.errors,
+      filetype = pre_ctx.filetype,
+      target = pre_ctx.target,
+    }
+    state.last_context = ctx
+    if impl_code and impl_code ~= "" then
+      ctx.code = ctx.code .. "\n\n### Linked Code (" .. tostring(source_lbl or "linked") .. "):\n" .. impl_code
+    end
+
+    local prompt
+    if ctx.errors ~= "" then
+      prompt = "I'm stopped on this code with an error. What am I looking at, why is it failing, and what's the likely fix?\n\nFiletype: "
+        .. ctx.filetype
+        .. "\nError: "
+        .. ctx.errors
+        .. "\n\nCode:\n"
+        .. ctx.code
+    else
+      prompt = "What am I working on here? Explain what this code does, how it fits the surrounding file, and anything I should be careful about. Be brief and concrete.\n\nFiletype: "
+        .. ctx.filetype
+        .. "\n\nCode:\n"
+        .. ctx.code
+    end
+
+    M.send_request({
+      origin = origin,
+      model = "flash",
+      prompt = prompt,
+      title = "Here",
+      temperature = 0.1,
+      target = ctx.target,
+      filetype = ctx.filetype,
+      episode = opts.episode,
+    })
+  end)
+  return true, nil
 end
 
 -- ==================== MANUAL INTENT PICKER ====================
 -- One keymap: type a request, pick the intent manually, and preserve the typed prompt.
-function M.ask_smart()
+function M.ask_smart(opts)
+  opts = opts or {}
+  -- Bind origin & context synchronously BEFORE input/select prompts.
+  local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+  local pre_ctx = opts.captured_ctx or gather_context("explain")
+
+  -- In a study root, redirect immediately without offering free-form AI generation.
+  if origin.root_class == "personal" and origin.mode == "study" then
+    redirect_study_to_card(origin)
+    return false, "denied_study_mode"
+  end
+
   vim.ui.input({ prompt = "AI (describe what you want): " }, function(input)
     if not input or input == "" then
       return
@@ -444,11 +658,17 @@ function M.ask_smart()
       local intent = label
       -- question-ish requests have no buffer target
       if intent == "question" then
-        M.send_request({ model = "flash", prompt = input, title = "Question", temperature = 0.7 })
+        M.send_request({
+          origin = origin,
+          model = "flash",
+          prompt = input,
+          title = "Question",
+          temperature = 0.7,
+        })
         return
       end
       -- Preserve the user's typed prompt when routing to a code intent
-      M.ask(intent, { user_prompt = input })
+      M.ask(intent, { user_prompt = input, origin = origin, captured_ctx = pre_ctx })
     end
 
     vim.ui.select(
@@ -461,14 +681,27 @@ function M.ask_smart()
       end
     )
   end)
+  return true, nil
 end
 
 -- ==================== GIT ====================
-function M.generate_commit_message()
+function M.generate_commit_message(opts)
+  opts = opts or {}
+  local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
+  local auth, deny_reason = authorize_or_block(origin, "Commit Message", { model = "micro" })
+  if not auth then
+    return false, deny_reason
+  end
+
   vim.system(
     { "git", "diff", "--cached" },
     { text = true },
     vim.schedule_wrap(function(obj)
+      local live = verify_live_display(origin, false)
+      if not live.allowed then
+        vim.notify("AI commit message cancelled: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+        return
+      end
       if obj.code ~= 0 then
         local err = (obj.stderr and obj.stderr ~= "") and obj.stderr or "git diff --cached failed"
         vim.notify(err, vim.log.levels.ERROR)
@@ -481,6 +714,7 @@ function M.generate_commit_message()
       end
 
       M.send_request({
+        origin = origin,
         model = "micro",
         prompt = "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
         title = "Commit Message",
@@ -488,11 +722,49 @@ function M.generate_commit_message()
       })
     end)
   )
+  return true, nil
 end
 
--- ==================== MISC ====================
+-- ==================== REOPEN (POLICY-GATED) ====================
 function M.toggle_window()
-  win_mgr.toggle({ title = " AI Output " })
+  local existing_win = win_mgr.get()
+  if existing_win then
+    win_mgr.close()
+    return true, nil
+  end
+
+  if not state.last_result or not state.last_result.origin then
+    scrub_output("no_cached_result")
+    vim.notify("AI: no permitted output to reopen for this root.", vim.log.levels.INFO, { title = "AI Policy" })
+    return false, "no_cached_result"
+  end
+
+  local live = verify_live_display(state.last_result.origin, false)
+  if not live.allowed then
+    scrub_output(live.reason)
+    vim.notify("AI reopen blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    return false, live.reason
+  end
+
+  local r = state.last_result
+  return show_result(r.model, r.title, r.text, nil, {
+    max_tokens = r.max_tokens,
+    target = r.target,
+    open_buffer = r.open_buffer,
+    filetype = r.filetype,
+    origin = r.origin,
+  })
+end
+
+function M._get_buffer_lines()
+  if not (buf_mgr.buf_id and vim.api.nvim_buf_is_valid(buf_mgr.buf_id)) then
+    return {}
+  end
+  return vim.api.nvim_buf_get_lines(buf_mgr.buf_id, 0, -1, false)
+end
+
+function M._is_window_open()
+  return win_mgr.get() ~= nil
 end
 
 return M
