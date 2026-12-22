@@ -10,6 +10,7 @@ return {
     },
     config = function()
       local dotnet = require("easy-dotnet")
+      local runner = require("coach.dotnet_runner")
       dotnet.setup({
         lsp = {
           enabled = true,
@@ -31,11 +32,14 @@ return {
             },
           },
         },
-        debugger = { auto_register_dap = true },
+        -- Keep `dap.adapters.coreclr` single-sourced from our nvim-dap config below
+        -- so missing netcoredbg never registers a broken adapter.
+        debugger = { auto_register_dap = false },
         test_runner = {
           viewmode = "float",
           enable_buffer_test_execution = true,
-          noBuild = true,
+          -- Never treat stale noBuild output as a check of current edits.
+          noBuild = false,
           mappings = {
             run_test_from_buffer = { lhs = "<leader>ct", desc = "C# Run Test" },
             debug_test = { lhs = "<leader>cT", desc = "C# Debug Test" },
@@ -43,24 +47,15 @@ return {
           },
         },
         picker = "telescope",
+        -- Argv-based termopen (no shell string concatenation; safe with spaced paths).
         terminal = function(path, action, args)
-          args = args or ""
-          local commands = {
-            run = "dotnet run --project " .. path .. " " .. args,
-            test = "dotnet test " .. path .. " " .. args,
-            restore = "dotnet restore " .. path .. " " .. args,
-            build = "dotnet build " .. path .. " " .. args,
-          }
-          local command = commands[action]
-          if not command then
-            vim.notify("easy-dotnet: unknown terminal action: " .. tostring(action), vim.log.levels.ERROR)
+          local argv, err = runner.build_dotnet_action_argv(action, path, args)
+          if not argv then
+            vim.notify("easy-dotnet: " .. tostring(err), vim.log.levels.ERROR)
             return
           end
           vim.cmd("vsplit | enew")
-          local chan = vim.fn.termopen(vim.o.shell)
-          if chan and chan > 0 then
-            vim.api.nvim_chan_send(chan, command .. "\n")
-          end
+          vim.fn.termopen(argv)
         end,
       })
 
@@ -69,8 +64,13 @@ return {
       local k = vim.keymap.set
       k("n", "<leader>cp", function() require("easy-dotnet").run_project() end, { desc = ".NET Run Project" })
       k("n", "<leader>cb", function()
-        vim.cmd("vsplit")
-        vim.cmd("term dotnet build")
+        local dotnet_exe = runner.resolve_dotnet()
+        if not dotnet_exe then
+          vim.notify("dotnet CLI not found on PATH or standard user install locations.", vim.log.levels.WARN)
+          return
+        end
+        vim.cmd("vsplit | enew")
+        vim.fn.termopen({ dotnet_exe, "build" })
       end, { desc = ".NET Build (Visible)" })
       k("n", "<leader>cx", function() require("easy-dotnet").secrets() end, { desc = ".NET Secrets" })
     end,
@@ -86,6 +86,7 @@ return {
     config = function()
       local dap = require("dap")
       local dapui = require("dapui")
+      local runner = require("coach.dotnet_runner")
       dapui.setup()
 
       dap.listeners.before.attach.dapui_config = function() dapui.open() end
@@ -93,47 +94,14 @@ return {
       dap.listeners.before.event_terminated.dapui_config = function() dapui.close() end
       dap.listeners.before.event_exited.dapui_config = function() dapui.close() end
 
-      local function resolve_netcoredbg()
-        local from_path = vim.fn.exepath("netcoredbg")
-        if from_path ~= "" then
-          return from_path
-        end
-        local mason_bin = vim.fs.joinpath(vim.fn.stdpath("data"), "mason", "bin")
-        local candidates = vim.fn.has("win32") == 1
-            and { "netcoredbg.exe", "netcoredbg.cmd", "netcoredbg" }
-          or { "netcoredbg" }
-        for _, name in ipairs(candidates) do
-          local full = vim.fs.joinpath(mason_bin, name)
-          if vim.fn.executable(full) == 1 then
-            return full
-          end
-        end
-        return vim.fs.joinpath(mason_bin, candidates[1])
+      -- Register `coreclr` ONLY when a real `netcoredbg` executable is found.
+      -- Missing debugger leaves tests (<leader>tr / CLI fallback) fully usable.
+      local coreclr_adapter = runner.build_coreclr_adapter()
+      if coreclr_adapter then
+        dap.adapters[runner.DAP_ADAPTER_NAME] = coreclr_adapter
       end
 
-      dap.adapters.coreclr = {
-        type = "executable",
-        command = resolve_netcoredbg(),
-        args = { "--interpreter=vscode" },
-      }
-
-      dap.configurations.cs = {
-        {
-          type = "coreclr",
-          name = "launch - netcoredbg",
-          request = "launch",
-          program = function()
-            local cwd = vim.fn.getcwd()
-            local d = vim.fn.fnamemodify(cwd, ":t")
-            local possible_dll = vim.fn.glob(cwd .. "/bin/Debug/net*/" .. d .. ".dll", false, true)
-            if #possible_dll > 0 then
-              return possible_dll[1]
-            else
-              return vim.fn.input("Path to dll: ", vim.fn.getcwd() .. "/bin/Debug/", "file")
-            end
-          end,
-        },
-      }
+      dap.configurations.cs = runner.build_dap_cs_configurations()
 
       local k = vim.keymap.set
       k("n", "<leader>b", function() dap.toggle_breakpoint() end, { desc = "Debug: Toggle Breakpoint" })
@@ -146,45 +114,64 @@ return {
     end,
   },
 
-  -- 3. Testing (Neotest)
+  -- 3. Testing (Neotest) — extends LazyVim's test.core extra via opts only.
+  -- Does NOT override `config`, preserving LazyVim's adapter conversion (keyed map -> list)
+  -- and existing consumers (e.g. trouble, overseer, neotest-python).
   {
     "nvim-neotest/neotest",
     dependencies = {
       "Issafalcon/neotest-dotnet",
     },
-    opts = {
-      adapters = {
-        ["neotest-dotnet"] = {
-          discovery_root = "project",
-          dap = { adapter_name = "coreclr" },
-          -- Support NUnit and TUnit attributes
-          custom_attributes = {
-            xunit = { "Fact", "Theory" },
-            nunit = { "Test", "TestCase", "TestCaseSource", "Values" },
-            tunit = { "Test", "Arguments", "ClassDataSource", "MethodDataSource", "Matrix" },
-            mstest = { "TestMethod", "DataTestMethod" },
-          },
-          -- Ensure it works with the new Microsoft.Testing.Platform (TUnit uses this)
-          dotnet_test_args = { "--verbosity", "minimal" },
-        },
+    opts = function(_, opts)
+      return require("coach.dotnet_runner").extend_neotest_opts(opts)
+    end,
+    keys = {
+      {
+        "<leader>tr",
+        function()
+          require("coach.dotnet_runner").run_nearest()
+        end,
+        desc = "Run Nearest",
+      },
+      {
+        "<leader>td",
+        function()
+          require("coach.dotnet_runner").debug_nearest()
+        end,
+        desc = "Debug Nearest",
+      },
+      {
+        "<leader>tf",
+        function()
+          local ui = package.loaded["coach.ui"]
+          if ui and ui.close_card then pcall(ui.close_card) end
+          require("neotest").run.run(vim.fn.expand("%"))
+        end,
+        desc = "Run Current File",
+      },
+      {
+        "<leader>ta",
+        function()
+          local ui = package.loaded["coach.ui"]
+          if ui and ui.close_card then pcall(ui.close_card) end
+          require("neotest").run.run(vim.fn.getcwd())
+        end,
+        desc = "Run All Tests",
+      },
+      {
+        "<leader>ts",
+        function()
+          require("neotest").summary.toggle()
+        end,
+        desc = "Toggle Summary",
+      },
+      {
+        "<leader>to",
+        function()
+          require("neotest").output.open({ enter = true })
+        end,
+        desc = "Show Output",
       },
     },
-    config = function(_, opts)
-      local neotest = require("neotest")
-      local ok_tc, test_coach = pcall(require, "coach.test_coach")
-      if ok_tc and type(test_coach.consumer) == "function" then
-        opts.consumers = opts.consumers or {}
-        opts.consumers.coach = test_coach.consumer
-      end
-      neotest.setup(opts)
-      
-      local k = vim.keymap.set
-      k("n", "<leader>tr", function() neotest.run.run() end, { desc = "Run Nearest" })
-      k("n", "<leader>td", function() neotest.run.run({ strategy = "dap" }) end, { desc = "Debug Nearest" })
-      k("n", "<leader>tf", function() neotest.run.run(vim.fn.expand("%")) end, { desc = "Run Current File" })
-      k("n", "<leader>ta", function() neotest.run.run(vim.fn.getcwd()) end, { desc = "Run All Tests" })
-      k("n", "<leader>ts", function() neotest.summary.toggle() end, { desc = "Toggle Summary" })
-      k("n", "<leader>to", function() neotest.output.open({ enter = true }) end, { desc = "Show Output" })
-    end,
   },
 }

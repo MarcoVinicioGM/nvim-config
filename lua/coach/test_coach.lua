@@ -1,15 +1,19 @@
 -- coach/test_coach.lua
--- Soft, pcall-guarded Neotest failure coach (PLAN §4 Rank 8):
+-- Soft, pcall-guarded Neotest failure coach (v4 P09):
 --   * Zero hard dependency on neotest or nvim-dap being installed
---   * Tolerates adapter result shape differences (neotest-dotnet, xunit, nunit, tunit, mstest, unknown)
---   * Emits an L1/L2 Socratic debugging question on test failure (hypothesis-first, anti-guessing)
---   * On 2nd+ consecutive failure of the same test, offers a DAP drill (<leader>td / <leader>dB) hint
---   * Records metadata-only `test_failure` events in coach.ledger (zero test code/paths)
+--   * Processes ONLY final C# leaf test results, scoped by project, adapter, and full local test ID
+--   * Ignores partial updates, duplicate/parent container nodes, and non-C# adapters/languages
+--   * Resets failure streak and clears available question on pass (scoped to that exact leaf)
+--   * Makes at most ONE question available per final run (on 2nd+ failure or recognized exception)
+--   * Only explicitly opening an available question records L1 (metadata-only, zero test code/names/paths)
+--   * Zero automatic vim.notify toasts, zero auto-advance, zero DAP launches
+--   * Consumer registration is idempotent per client (registered once via plugins/csharp.lua)
 
 local M = {}
 
 local ledger = require("coach.ledger")
 local ladder = require("coach.ladder")
+local policy = require("coach.policy")
 
 M.EXCEPTION_QUESTIONS = {
   NullReferenceException = {
@@ -59,13 +63,93 @@ M.EXCEPTION_QUESTIONS = {
   },
 }
 
-local DAP_DRILL_HINT =
-  "DAP drill (2nd+ consecutive failure): run <leader>td (Debug Nearest) or set a conditional breakpoint with <leader>dB (Visual Studio: Ctrl+Alt+E first-chance exceptions)."
+local PARENT_NODE_TYPES = {
+  dir = true,
+  directory = true,
+  file = true,
+  namespace = true,
+  suite = true,
+  class = true,
+  parent = true,
+  container = true,
+}
+
+local NON_CS_EXTENSIONS = {
+  ".py",
+  ".js",
+  ".jsx",
+  ".ts",
+  ".tsx",
+  ".go",
+  ".rs",
+  ".lua",
+  ".rb",
+  ".java",
+  ".kt",
+  ".c",
+  ".cpp",
+  ".cc",
+  ".h",
+  ".hpp",
+}
 
 local state = {
-  streaks = {}, -- [test_key] = consecutive_failure_count
+  streaks = {}, -- [scope_key] = consecutive_failure_count
+  available = {}, -- [scope_key] = pending question metadata (not yet opened/logged)
+  last_available_key = nil,
   attached = false,
+  attached_clients = setmetatable({}, { __mode = "k" }),
+  register_count = 0,
 }
+
+local function normalize_project(root)
+  local s = tostring(root or "")
+  if s == "" then
+    s = (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd()) or ""
+  end
+  s = s:gsub("\\", "/")
+  if #s > 1 then
+    s = s:gsub("/+$", "")
+  end
+  if vim and vim.fn and vim.fn.has and vim.fn.has("win32") == 1 then
+    s = s:lower()
+  end
+  return s
+end
+
+local function normalize_adapter(adapter_id)
+  return tostring(adapter_id or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+--- Build the in-memory scoped test identity key (never persisted to disk/ledger).
+function M.make_scope_key(project_root, adapter_id, full_local_id)
+  return normalize_project(project_root) .. "\0" .. normalize_adapter(adapter_id) .. "\0" .. tostring(full_local_id or "")
+end
+
+--- Return true only for C# / .NET test adapters (or `.cs` entries when adapter_id is omitted).
+function M.is_csharp_adapter(adapter_id, raw_id)
+  local norm = normalize_adapter(adapter_id)
+  if norm ~= "" then
+    if norm:find("neotest%-dotnet") or norm:find("dotnet") or norm:find("csharp") then
+      return true
+    end
+    if norm == "xunit" or norm == "nunit" or norm == "tunit" or norm == "mstest" then
+      return true
+    end
+    return false
+  end
+
+  local id_lower = tostring(raw_id or ""):lower()
+  if id_lower:find("%.cs::", 1, false) or id_lower:find("%.cs$", 1, false) then
+    return true
+  end
+  for _, ext in ipairs(NON_CS_EXTENSIONS) do
+    if id_lower:find(ext .. "::", 1, true) or id_lower:sub(-#ext) == ext then
+      return false
+    end
+  end
+  return false
+end
 
 --- Classify a CLR exception or assertion failure from raw adapter text.
 function M.classify_exception(text)
@@ -102,7 +186,6 @@ end
 
 local function normalize_test_name(raw_id)
   local s = tostring(raw_id or "test")
-  -- Strip file paths before :: if neotest pos_id format ("/path/FooTests.cs::Namespace.FooTests::MyTest")
   local tail = s:match("::([^:]+)$") or s:match("[^/\\]+$") or s
   return tail:sub(1, 100)
 end
@@ -136,128 +219,360 @@ local function extract_error_text(res)
   return table.concat(parts, "\n")
 end
 
---- Tolerantly normalize neotest adapter results into { passed = {...}, failed = {...} }.
---- Supports map shape `{ [pos_id] = { status, short, errors, ... } }` and list shape.
-function M.extract_failures(results)
+local function is_parent_prefix(candidate, other)
+  if type(candidate) ~= "string" or type(other) ~= "string" then
+    return false
+  end
+  if #other <= #candidate then
+    return false
+  end
+  if other:sub(1, #candidate) ~= candidate then
+    return false
+  end
+  local rest = other:sub(#candidate + 1)
+  if rest:sub(1, 2) == "::" then
+    return true
+  end
+  local ch = rest:sub(1, 1)
+  return ch == "/" or ch == "\\" or ch == "." or ch == "("
+end
+
+local function is_bare_container_id(raw_id)
+  local s = tostring(raw_id or "")
+  if s == "" then
+    return true
+  end
+  local tail = s:sub(-1)
+  if tail == "/" or tail == "\\" then
+    return true
+  end
+  local lower = s:lower()
+  if not lower:find("::", 1, true) then
+    if lower:sub(-3) == ".cs" or lower:sub(-7) == ".csproj" or lower:sub(-4) == ".sln" then
+      return true
+    end
+  end
+  return false
+end
+
+local function lookup_node_type(raw_id, val, opts)
+  if type(val) == "table" then
+    local t = val.type or val.node_type
+    if type(t) == "string" and t ~= "" then
+      return t:lower()
+    end
+  end
+  if opts and type(opts.positions) == "table" then
+    local p = opts.positions[raw_id]
+    if type(p) == "table" then
+      local t = p.type or (type(p.data) == "table" and p.data.type)
+      if type(t) == "string" and t ~= "" then
+        return t:lower()
+      end
+    end
+  end
+  if opts and type(opts.client) == "table" and type(opts.client.get_position) == "function" then
+    local ok, pos = pcall(opts.client.get_position, opts.client, raw_id)
+    if ok and type(pos) == "table" and type(pos.data) == "function" then
+      local ok_d, data = pcall(pos.data, pos)
+      if ok_d and type(data) == "table" and type(data.type) == "string" then
+        return data.type:lower()
+      end
+    end
+  end
+  return nil
+end
+
+--- Collect normalized `(raw_id, val)` entries from map-shaped or list-shaped results.
+local function collect_entries(results)
+  local entries = {}
+  local all_ids = {}
+  local id_seen = {}
+
+  local function add_id(id)
+    if type(id) == "string" and id ~= "" and not id_seen[id] then
+      id_seen[id] = true
+      table.insert(all_ids, id)
+    end
+  end
+
+  for key, val in pairs(results) do
+    if type(val) == "table" then
+      local raw_id = tostring(val.id or val.name or key)
+      add_id(raw_id)
+      table.insert(entries, {
+        raw_id = raw_id,
+        val = val,
+      })
+    end
+  end
+
+  table.sort(all_ids)
+  return entries, all_ids
+end
+
+--- Normalize neotest adapter results into leaf-only `{ passed = {...}, failed = {...} }`.
+--- Filters out non-C# entries, parent/file/dir/namespace/class/theory-container nodes,
+--- and deduplicates identical leaf identities within the batch.
+function M.extract_failures(results, opts)
+  opts = opts or {}
   local passed = {}
   local failed = {}
   if type(results) ~= "table" then
     return passed, failed
   end
 
-  for key, val in pairs(results) do
-    if type(val) == "table" then
-      local status = tostring(val.status or val.outcome or ""):lower()
-      local raw_id = val.id or val.name or key
-      local test_key = tostring(raw_id)
-      if status == "passed" or status == "pass" or status == "ok" then
-        table.insert(passed, test_key)
-      elseif status == "failed" or status == "fail" or status == "error" then
-        local err_text = extract_error_text(val)
-        local exc = M.classify_exception(err_text)
-        table.insert(failed, {
-          key = test_key,
-          display_name = normalize_test_name(raw_id),
-          exception = exc,
-          summary = err_text ~= "" and err_text or "test failed",
-        })
+  local adapter_id = opts.adapter_id
+  local entries, all_ids = collect_entries(results)
+
+  if type(opts.positions) == "table" then
+    for pos_id, _ in pairs(opts.positions) do
+      if type(pos_id) == "string" and pos_id ~= "" then
+        local exists = false
+        for _, id in ipairs(all_ids) do
+          if id == pos_id then
+            exists = true
+            break
+          end
+        end
+        if not exists then
+          table.insert(all_ids, pos_id)
+        end
       end
     end
   end
 
+  local function is_parent_node(raw_id, val)
+    local node_type = lookup_node_type(raw_id, val, opts)
+    if node_type and PARENT_NODE_TYPES[node_type] then
+      return true
+    end
+    if type(val) == "table" and type(val.children) == "table" and next(val.children) ~= nil then
+      return true
+    end
+    if node_type ~= "test" and is_bare_container_id(raw_id) then
+      return true
+    end
+    for _, other in ipairs(all_ids) do
+      if is_parent_prefix(raw_id, other) then
+        return true
+      end
+    end
+    return false
+  end
+
+  local leaf_by_id = {}
+  local status_rank = { failed = 3, error = 3, fail = 3, passed = 2, pass = 2, ok = 2 }
+
+  for _, entry in ipairs(entries) do
+    local raw_id = entry.raw_id
+    local val = entry.val
+
+    if M.is_csharp_adapter(adapter_id, raw_id) and not is_parent_node(raw_id, val) then
+      local status = tostring(val.status or val.outcome or ""):lower()
+      local rank = status_rank[status]
+      if rank then
+        local prev = leaf_by_id[raw_id]
+        if not prev or rank > prev.rank then
+          leaf_by_id[raw_id] = {
+            raw_id = raw_id,
+            val = val,
+            status = status,
+            rank = rank,
+          }
+        end
+      end
+    end
+  end
+
+  for raw_id, leaf in pairs(leaf_by_id) do
+    if leaf.status == "passed" or leaf.status == "pass" or leaf.status == "ok" then
+      table.insert(passed, raw_id)
+    else
+      local err_text = extract_error_text(leaf.val)
+      local exc = M.classify_exception(err_text)
+      table.insert(failed, {
+        key = raw_id,
+        display_name = normalize_test_name(raw_id),
+        exception = exc,
+        recognized = (exc ~= "Unknown"),
+        summary = err_text ~= "" and err_text or "test failed",
+      })
+    end
+  end
+
+  table.sort(passed)
   table.sort(failed, function(a, b)
     return a.key < b.key
   end)
   return passed, failed
 end
 
---- Process a neotest results update; returns emitted coaching messages (pure-testable).
+--- Process a neotest results update.
+---   * Ignores partial updates and non-C# adapters completely.
+---   * Ignores parent/container duplicates and scopes leaves by (project, adapter, full local id).
+---   * Resets streak and clears available question on pass.
+---   * Makes at most ONE question available per final run (2nd+ failure or recognized exception).
+---   * NEVER calls vim.notify, NEVER auto-records L1, NEVER auto-advances, NEVER launches DAP.
+--- Returns `{ candidate }` (at most 1 item) when a question becomes available, else `{}`.
 function M.handle_results(adapter_id, results, partial, opts)
   opts = opts or {}
   if partial then
     return {}
   end
-
-  local passed, failed = M.extract_failures(results)
-  for _, k in ipairs(passed) do
-    state.streaks[k] = 0
+  if type(results) ~= "table" or next(results) == nil then
+    return {}
+  end
+  if type(adapter_id) == "string" and adapter_id ~= "" and not M.is_csharp_adapter(adapter_id) then
+    return {}
   end
 
-  local emitted = {}
+  local project_root = opts.project_root or (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd()) or ""
+  local passed, failed = M.extract_failures(results, {
+    adapter_id = adapter_id,
+    positions = opts.positions,
+    client = opts.client,
+  })
+
+  for _, raw_id in ipairs(passed) do
+    local scope_key = M.make_scope_key(project_root, adapter_id, raw_id)
+    state.streaks[scope_key] = 0
+    state.available[scope_key] = nil
+    if state.last_available_key == scope_key then
+      state.last_available_key = nil
+    end
+  end
+
   if #failed == 0 then
-    return emitted
+    return {}
   end
 
-  local project_root = opts.project_root or (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd()) or nil
-  local mode = ladder.get_mode()
-
+  local eligible = {}
   for _, item in ipairs(failed) do
-    local streak = (state.streaks[item.key] or 0) + 1
-    state.streaks[item.key] = streak
+    local scope_key = M.make_scope_key(project_root, adapter_id, item.key)
+    local streak = (state.streaks[scope_key] or 0) + 1
+    state.streaks[scope_key] = streak
 
-    local spec = M.EXCEPTION_QUESTIONS[item.exception] or M.EXCEPTION_QUESTIONS.Unknown
-    local level = (streak >= 2) and 2 or 1
-    local question = (level == 2) and spec.l2 or spec.l1
-    local dap_hint = (streak >= 2) and DAP_DRILL_HINT or nil
+    -- A second failure OR a recognized exception makes a question available.
+    if streak >= 2 or item.recognized then
+      local spec = M.EXCEPTION_QUESTIONS[item.exception] or M.EXCEPTION_QUESTIONS.Unknown
+      local candidate = {
+        scope_key = scope_key,
+        adapter_id = normalize_adapter(adapter_id),
+        project_root = project_root,
+        test_name = item.display_name,
+        exception = item.exception,
+        recognized = item.recognized,
+        rule_id = spec.rule_id,
+        streak = streak,
+        question_available = true,
+        level_recorded = 0, -- L1 is recorded ONLY on explicit open_available()
+        opened = false,
+      }
+      state.available[scope_key] = candidate
+      table.insert(eligible, candidate)
+    end
+  end
 
-    local msg = string.format(
-      "Coach Test [%s · L%d · fail #%d]: %s%s",
-      item.display_name,
-      level,
-      streak,
-      question,
-      dap_hint and ("\n" .. dap_hint) or ""
-    )
+  if #eligible == 0 then
+    return {}
+  end
 
+  -- Pick at most ONE final C# leaf candidate per run:
+  -- highest failure streak, then recognized exception, then stable scope_key order.
+  table.sort(eligible, function(a, b)
+    if a.streak ~= b.streak then
+      return a.streak > b.streak
+    end
+    if a.recognized ~= b.recognized then
+      return a.recognized and not b.recognized
+    end
+    return a.scope_key < b.scope_key
+  end)
+
+  local top = eligible[1]
+  state.last_available_key = top.scope_key
+  return { top }
+end
+
+--- Peek at an available test question without recording L1 or modifying state.
+function M.get_available(scope_key)
+  local key = scope_key or state.last_available_key
+  if not key then
+    return nil
+  end
+  local item = state.available[key]
+  if not item then
+    return nil
+  end
+  return vim.deepcopy(item)
+end
+
+--- Explicitly open an available test question.
+--- THIS is the only place L1 is recorded (metadata-only: zero test names, paths, or error prose).
+function M.open_available(scope_key, opts)
+  opts = opts or {}
+  local key = scope_key or state.last_available_key
+  if not key then
+    return nil, "no_available_question"
+  end
+  local item = state.available[key]
+  if not item then
+    return nil, "no_available_question"
+  end
+
+  local spec = M.EXCEPTION_QUESTIONS[item.exception] or M.EXCEPTION_QUESTIONS.Unknown
+  local mode = opts.mode or ladder.get_mode()
+
+  if not item.opened then
+    item.opened = true
+    item.level_recorded = 1
+    local ledger_rule_id = policy.is_valid_rule_id(spec.rule_id) and spec.rule_id or "TEST_FAILURE"
     pcall(ledger.record, {
       mode = mode,
       event_type = "test_failure",
-      rule_id = spec.rule_id,
+      rule_id = ledger_rule_id,
       habit_category = "testing",
-      level = level,
-      max_level_viewed = level,
-      failure_streak = streak,
-      project_root = project_root,
-    })
-
-    table.insert(emitted, {
-      test_name = item.display_name,
-      exception = item.exception,
-      rule_id = spec.rule_id,
-      level = level,
-      streak = streak,
-      question = question,
-      dap_hint = dap_hint,
-      message = msg,
+      level = 1,
+      max_level_viewed = 1,
+      failure_streak = item.streak,
+      project_root = item.project_root,
     })
   end
 
-  -- Emit at most one concise notification per test run (avoid flooding on bulk test failures)
-  if opts.silent ~= true and not ladder.is_quiet() and #emitted > 0 then
-    local top = emitted[1]
-    local suffix = (#emitted > 1) and string.format("\n(+%d more failing test(s))", #emitted - 1) or ""
-    vim.notify(top.message .. suffix, vim.log.levels.INFO, { title = "Coach Test" })
-  end
-
-  return emitted
+  return {
+    scope_key = item.scope_key,
+    rule_id = spec.rule_id,
+    exception = item.exception,
+    streak = item.streak,
+    level = 1,
+    question = spec.l1,
+    opened = true,
+  }, nil
 end
 
---- Neotest consumer factory (pass in neotest opts.consumers.coach = require("coach.test_coach").consumer).
---- Safe when neotest or nvim-dap is absent.
+--- Neotest consumer factory (registered once in plugins/csharp.lua via opts.consumers.coach).
+--- Idempotent per client; safe when neotest or nvim-dap is absent.
 function M.consumer(client)
   if type(client) ~= "table" or type(client.listeners) ~= "table" then
     return {}
   end
+  if state.attached_clients[client] then
+    return {}
+  end
+  state.attached_clients[client] = true
   state.attached = true
+  state.register_count = state.register_count + 1
+
   client.listeners.results = function(adapter_id, results, partial)
     vim.schedule(function()
-      pcall(M.handle_results, adapter_id, results, partial)
+      pcall(M.handle_results, adapter_id, results, partial, { client = client })
     end)
   end
   return {}
 end
 
---- Soft-attach check (never forces neotest or nvim-dap to load).
+--- Soft-attach check (never forces neotest or nvim-dap to load; never overwrites an existing consumer).
 function M.attach()
   if state.attached then
     return true
@@ -266,7 +581,11 @@ function M.attach()
     return false
   end
   local ok, nt = pcall(require, "neotest")
-  if ok and type(nt) == "table" and type(nt.consumers) == "table" and not nt.consumers.coach then
+  if ok and type(nt) == "table" and type(nt.consumers) == "table" then
+    if nt.consumers.coach then
+      state.attached = true
+      return true
+    end
     nt.consumers.coach = M.consumer
     state.attached = true
     return true
@@ -274,13 +593,27 @@ function M.attach()
   return false
 end
 
-function M.get_streak(test_key)
-  return state.streaks[test_key] or 0
+--- Return failure streak for a scoped `(project_root, adapter_id, full_local_id)` tuple
+--- or a pre-built `scope_key`.
+function M.get_streak(project_root_or_key, adapter_id, full_local_id)
+  if adapter_id ~= nil or full_local_id ~= nil then
+    local key = M.make_scope_key(project_root_or_key, adapter_id, full_local_id)
+    return state.streaks[key] or 0
+  end
+  return state.streaks[project_root_or_key] or 0
+end
+
+function M.get_register_count()
+  return state.register_count
 end
 
 function M.reset_state_for_tests()
   state.streaks = {}
+  state.available = {}
+  state.last_available_key = nil
   state.attached = false
+  state.attached_clients = setmetatable({}, { __mode = "k" })
+  state.register_count = 0
 end
 
 return M

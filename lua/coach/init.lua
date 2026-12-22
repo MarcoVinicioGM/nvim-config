@@ -724,10 +724,8 @@ function M.setup(opts)
   register_commands()
   keymaps.apply()
 
-  -- Softly attach neotest failure coach if neotest is already loaded (no hard dep)
-  pcall(function()
-    require("coach.test_coach").attach()
-  end)
+  -- Note: `coach.test_coach` is registered ONCE via `plugins/csharp.lua`
+  -- extending LazyVim's test.core extra `opts.consumers.coach`.
 
   local group = vim.api.nvim_create_augroup("CoachCore", { clear = true })
 

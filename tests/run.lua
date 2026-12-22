@@ -71,6 +71,11 @@ local SUITES = {
     module = "suites.shipment",
     desc = "P08: first predictive card (Shipment); zero title/citation/rubric/variant leak before commitment; mc without LSP/parser/Git; contradicted first prediction stays contradicted; C# fixture",
   },
+  {
+    name = "test_results",
+    module = "suites.test_results",
+    desc = "P09: LazyVim test.core extension, single test_coach registration, leaf-only C# filtering (mixed adapters, duplicate parents, same-named tests, partial updates, pass reset), no auto toasts, coreclr & spaced-path CLI fallback",
+  },
 }
 
 local function suite_index()
