@@ -66,6 +66,11 @@ local SUITES = {
     module = "suites.whisper",
     desc = "P07: quiet bounded save path; no feedback or regex linting; eligible ranges; suppression, cooldown boundaries, two buffers, local dismissals, gj/gk",
   },
+  {
+    name = "shipment",
+    module = "suites.shipment",
+    desc = "P08: first predictive card (Shipment); zero title/citation/rubric/variant leak before commitment; mc without LSP/parser/Git; contradicted first prediction stays contradicted; C# fixture",
+  },
 }
 
 local function suite_index()

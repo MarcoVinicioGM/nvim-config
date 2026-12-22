@@ -367,15 +367,96 @@ local RULES = {
       [3] = "Pattern: Enforce standard .NET naming (`IDE1006` / `CA1707`) — PascalCase for public members without underscores (except test methods), `_camelCase` for private fields, and back it with `.editorconfig`.\nDoc: Naming rules (press [d] to open)\nCurriculum: Book 1 Ch 2 (C# Syntax & Conventions).",
     },
   },
+
+  -- ==================== 7. PREDICTIVE EXERCISES (MANUAL ONLY) ====================
+  {
+    id = "COACH_REF_BY_VALUE",
+    aliases = { "shipment", "ref-by-value", "copies" },
+    kind = "predictive",
+    manual_only = true,
+    automatic = false,
+    review_status = "pending_human_review",
+    studio_formal_item = false,
+    habit = "types_oop",
+    topic_id = "ref-by-value",
+    unit_id = "w01",
+    unit_ids = { "w01", "w03" },
+    -- Never displayed before L3 (or before commitment at L1):
+    title = "Reference parameters passed by value vs by ref, and struct copies with reference fields",
+    -- Spoiler-free label for the clean-line <leader>mc practice chooser:
+    chooser_label = "Shipment batch adjustment (predict caller state)",
+    roslyn_codes = {},
+    doc_url = "https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/method-parameters",
+    doc_title = "Method parameters (C# reference)",
+    extra_docs = {
+      {
+        title = "Structure types (C# reference)",
+        url = "https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/builtin-types/struct",
+      },
+    },
+    curriculum_ref = { book = 1, chapter = 2, topic = "Parameters, value copies, and reference identity" },
+    blind_spot_tags = { "ref-by-value", "class-vs-struct" },
+    respects_no_interfaces = true,
+    allow_skeleton = true,
+    hunk_scoped = false,
+    severity_rank = 3,
+    -- Never displayed before commitment (or before L3):
+    mechanism_rubric = "Passing a class variable without `ref` copies the reference into the parameter's own variable slot: mutating through that copy updates the shared Shipment (both caller variables see 5), while reassigning the parameter only rebinds the callee's slot (both caller variables still see 5). Passing the first variable by `ref` aliases that caller variable directly, so reassigning the parameter rebinds only the first caller variable to the count-20 Shipment while the second alias still sees 5. Copying a struct copies its field values — for a mutable List field, both copies hold references to the same list until one struct's field is reassigned.",
+    stages = {
+      {
+        id = "by_value",
+        label = "Case 1 of 3",
+        setup = "Two caller variables (`first` and `alias`) point to the same `Shipment` with `Count = 4`. A method takes an ordinary `Shipment` parameter, increments its `Count`, and then assigns a different `Shipment` with `Count = 20` to that parameter.",
+        before_running = "What count does each caller variable see on return? Which line could change your answer?",
+        check = "Break after the increment and again after the assignment. Compare both caller variables with the parameter.",
+        doc_url = "https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/method-parameters",
+        doc_title = "Method parameters (C# reference)",
+      },
+      {
+        id = "by_ref",
+        label = "Case 2 of 3",
+        change_one_thing = "Pass the first variable by `ref` (with a fresh `Count = 4` setup). Predict both counts again.",
+        before_running = "With `first` passed by `ref` and a fresh `Count = 4` setup, what count does each caller variable see on return? Which line changes the outcome?",
+        check = "Break after the increment and again after the assignment. Compare `first`, `alias`, and the `ref` parameter.",
+        doc_url = "https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/method-parameters",
+        doc_title = "Method parameters (C# reference)",
+      },
+      {
+        id = "struct_mutable_list",
+        label = "Case 3 of 3",
+        change_one_thing = "Repeat with a `struct` holding a mutable `List<int>` field. Copy the struct to a second variable, add an entry to the list, then replace the list field on one variable.",
+        before_running = "After adding an entry and then replacing the list field on one copy, what entries does each struct variable observe? What was copied and what was not?",
+        check = "Break after adding an entry and again after reassigning the list field. Compare the list references held by both struct variables.",
+        doc_url = "https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/builtin-types/struct",
+        doc_title = "Structure types (C# reference)",
+      },
+    },
+    levels = {
+      [0] = "Question available (<leader>mc)",
+      [1] = "Two caller variables (`first` and `alias`) point to the same `Shipment` with `Count = 4`. A method takes an ordinary `Shipment` parameter, increments its `Count`, and then assigns a different `Shipment` with `Count = 20` to that parameter.\n\n**Before running** · What count does each caller variable see on return? Which line could change your answer?",
+      [2] = "Track the caller's variable and the callee's variable separately. Ask two distinct questions: which object's state was mutated, and which variable's storage slot was reassigned?",
+      [3] = "Mechanism: Passing a reference-type argument without `ref` copies the reference into a separate parameter variable. Mutating through that reference changes the shared object; reassigning the parameter only updates the callee's local slot.\n\nPassing by `ref` aliases the caller's variable itself, so reassigning the parameter updates that caller variable without affecting other aliases.\n\nCopying a `struct` copies each field value — when a field holds a mutable `List<T>` reference, both struct values point to the same list rather than cloning it until one field is reassigned.",
+      [4] = "Trace sketch (fill in each blank before checking):\n\n- Before call: caller `first` -> ___ | caller `alias` -> ___ | callee param -> ___\n- After mutation (`shipment.Count += 1`): `first.Count` = ___ | `alias.Count` = ___\n- After rebinding (`shipment = new Shipment(20)`): `first.Count` = ___ | `alias.Count` = ___\n- Which variable slot changed on each line: ___",
+    },
+  },
 }
 
 local BY_ID = {}
 local BY_ROSLYN = {}
+local EXERCISES = {}
+local EXERCISE_BY_KEY = {}
 
 for _, rule in ipairs(RULES) do
   BY_ID[rule.id] = rule
   for _, code in ipairs(rule.roslyn_codes or {}) do
     BY_ROSLYN[code] = rule
+  end
+  if rule.kind == "predictive" then
+    table.insert(EXERCISES, rule)
+    EXERCISE_BY_KEY[rule.id:lower()] = rule
+    for _, alias in ipairs(rule.aliases or {}) do
+      EXERCISE_BY_KEY[tostring(alias):lower()] = rule
+    end
   end
 end
 
@@ -389,6 +470,39 @@ end
 
 function M.get(id)
   return BY_ID[id]
+end
+
+function M.predictive_exercises()
+  return EXERCISES
+end
+
+function M.get_exercise(id_or_alias)
+  if type(id_or_alias) ~= "string" or id_or_alias == "" then
+    return nil
+  end
+  return BY_ID[id_or_alias] or EXERCISE_BY_KEY[id_or_alias:lower()]
+end
+
+function M.topic_for_rule(id)
+  local rule = BY_ID[id]
+  if not rule then
+    return nil
+  end
+  if type(rule.topic_id) == "string" and rule.topic_id ~= "" then
+    return rule.topic_id
+  end
+  if type(rule.blind_spot_tags) == "table" and rule.blind_spot_tags[1] then
+    return rule.blind_spot_tags[1]
+  end
+  return nil
+end
+
+function M.unit_for_rule(id)
+  local rule = BY_ID[id]
+  if not rule then
+    return nil
+  end
+  return rule.unit_id
 end
 
 function M.by_roslyn_code(code)

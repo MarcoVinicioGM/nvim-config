@@ -2313,73 +2313,79 @@ function M.reconcile_findings(bufnr, current_findings, ctx)
   for _, ep in ipairs(active) do
     ensure_episode_fields(ep, now)
 
-    -- Stale revision or mismatched analyzer cannot clear this episode.
-    local wrong_analyzer = (ctx.analyzer_id ~= nil and ep.analyzer_id ~= nil and ctx.analyzer_id ~= ep.analyzer_id)
-    local stale_rev = (type(ctx.revision) == "number" and type(ep.revision) == "number" and ctx.revision < ep.revision)
-    if wrong_analyzer or stale_rev then
+    -- Manual predictive exercises on legal code have no analyzer diagnostic;
+    -- analyzer reconciliation must never clear or mark them unknown.
+    if ep.source == "predictive" then
       table.insert(remaining, ep)
     else
-      local match = nil
-      if present_by_key[ep.finding_key] and not claimed_keys[ep.finding_key] then
-        match = present_by_key[ep.finding_key]
-        claimed_keys[ep.finding_key] = true
-      end
-
-      if match then
-        ep.lnum = match.lnum or ep.lnum
-        ep.col = match.col or ep.col
-        ep.end_lnum = match.end_lnum or ep.end_lnum
-        ep.end_col = match.end_col or ep.end_col
-        if type(ctx.revision) == "number" and ctx.revision > (ep.revision or 0) then
-          ep.revision = ctx.revision
-        end
+      -- Stale revision or mismatched analyzer cannot clear this episode.
+      local wrong_analyzer = (ctx.analyzer_id ~= nil and ep.analyzer_id ~= nil and ctx.analyzer_id ~= ep.analyzer_id)
+      local stale_rev = (type(ctx.revision) == "number" and type(ep.revision) == "number" and ctx.revision < ep.revision)
+      if wrong_analyzer or stale_rev then
         table.insert(remaining, ep)
       else
-        local age = now - (ep.created_at or now)
-        local same_analyzer = (ep.analyzer_id == nil or ctx.analyzer_id == ep.analyzer_id)
-        local newer_rev = (type(ctx.revision) ~= "number" or type(ep.revision) ~= "number" or ctx.revision > ep.revision)
+        local match = nil
+        if present_by_key[ep.finding_key] and not claimed_keys[ep.finding_key] then
+          match = present_by_key[ep.finding_key]
+          claimed_keys[ep.finding_key] = true
+        end
 
-        if age > EPISODE_TTL_SEC then
-          local tres = M.reduce(ep, {
-            type = "terminate",
-            terminal_state = "expired",
-            reason = "ttl_expired",
-            now = now,
-            record_ledger = ctx.record_ledger,
-          })
-          table.insert(closed, { episode = ep, terminal_state = "expired", outcome = tres.outcome })
-        elseif ctx.ambiguous == true then
-          local tres = M.reduce(ep, {
-            type = "terminate",
-            terminal_state = "unknown",
-            reason = "ambiguous_movement",
-            now = now,
-            record_ledger = ctx.record_ledger,
-          })
-          table.insert(closed, { episode = ep, terminal_state = "unknown", outcome = tres.outcome })
-        elseif ctx.analyzer_fresh == true and same_analyzer and newer_rev then
-          -- Same analyzer confirmed absence on a comparable newer revision -> `cleared` only!
-          local tres = M.reduce(ep, {
-            type = "terminate",
-            terminal_state = "cleared",
-            reason = "analyzer_confirmed_clear",
-            now = now,
-            record_ledger = ctx.record_ledger,
-          })
-          table.insert(closed, { episode = ep, terminal_state = "cleared", outcome = tres.outcome })
-        elseif type(ctx.revision) == "number" and type(ep.revision) == "number" and ctx.revision == ep.revision then
-          -- Same revision without newer confirmation: keep open (stale/duplicate snapshot).
+        if match then
+          ep.lnum = match.lnum or ep.lnum
+          ep.col = match.col or ep.col
+          ep.end_lnum = match.end_lnum or ep.end_lnum
+          ep.end_col = match.end_col or ep.end_col
+          if type(ctx.revision) == "number" and ctx.revision > (ep.revision or 0) then
+            ep.revision = ctx.revision
+          end
           table.insert(remaining, ep)
         else
-          -- Unverified absence without fresh analyzer confirmation -> `unknown` (never `resolved_self`).
-          local tres = M.reduce(ep, {
-            type = "terminate",
-            terminal_state = "unknown",
-            reason = "unverified_absence",
-            now = now,
-            record_ledger = ctx.record_ledger,
-          })
-          table.insert(closed, { episode = ep, terminal_state = "unknown", outcome = tres.outcome })
+          local age = now - (ep.created_at or now)
+          local same_analyzer = (ep.analyzer_id == nil or ctx.analyzer_id == ep.analyzer_id)
+          local newer_rev = (type(ctx.revision) ~= "number" or type(ep.revision) ~= "number" or ctx.revision > ep.revision)
+
+          if age > EPISODE_TTL_SEC then
+            local tres = M.reduce(ep, {
+              type = "terminate",
+              terminal_state = "expired",
+              reason = "ttl_expired",
+              now = now,
+              record_ledger = ctx.record_ledger,
+            })
+            table.insert(closed, { episode = ep, terminal_state = "expired", outcome = tres.outcome })
+          elseif ctx.ambiguous == true then
+            local tres = M.reduce(ep, {
+              type = "terminate",
+              terminal_state = "unknown",
+              reason = "ambiguous_movement",
+              now = now,
+              record_ledger = ctx.record_ledger,
+            })
+            table.insert(closed, { episode = ep, terminal_state = "unknown", outcome = tres.outcome })
+          elseif ctx.analyzer_fresh == true and same_analyzer and newer_rev then
+            -- Same analyzer confirmed absence on a comparable newer revision -> `cleared` only!
+            local tres = M.reduce(ep, {
+              type = "terminate",
+              terminal_state = "cleared",
+              reason = "analyzer_confirmed_clear",
+              now = now,
+              record_ledger = ctx.record_ledger,
+            })
+            table.insert(closed, { episode = ep, terminal_state = "cleared", outcome = tres.outcome })
+          elseif type(ctx.revision) == "number" and type(ep.revision) == "number" and ctx.revision == ep.revision then
+            -- Same revision without newer confirmation: keep open (stale/duplicate snapshot).
+            table.insert(remaining, ep)
+          else
+            -- Unverified absence without fresh analyzer confirmation -> `unknown` (never `resolved_self`).
+            local tres = M.reduce(ep, {
+              type = "terminate",
+              terminal_state = "unknown",
+              reason = "unverified_absence",
+              now = now,
+              record_ledger = ctx.record_ledger,
+            })
+            table.insert(closed, { episode = ep, terminal_state = "unknown", outcome = tres.outcome })
+          end
         end
       end
     end
@@ -2396,6 +2402,30 @@ end
 
 function M.get_episodes(bufnr)
   return state.active_episodes[bufnr] or {}
+end
+
+--- Register an explicit manual/predictive episode on `bufnr` without consuming
+--- proactive save cooldowns, hourly nudge caps, or emitting `nudge_shown`.
+function M.register_episode(bufnr, ep)
+  if type(ep) ~= "table" then
+    return nil
+  end
+  bufnr = bufnr or ep.bufnr or 0
+  ep.bufnr = bufnr
+  ensure_episode_fields(ep)
+  local list = state.active_episodes[bufnr]
+  if not list then
+    list = {}
+    state.active_episodes[bufnr] = list
+  end
+  for _, existing in ipairs(list) do
+    if existing.episode_id == ep.episode_id or existing.finding_key == ep.finding_key then
+      return existing
+    end
+  end
+  attach_anchor(ep)
+  table.insert(list, ep)
+  return ep
 end
 
 function M.find_episode_near(bufnr, lnum)

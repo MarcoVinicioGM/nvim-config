@@ -25,7 +25,7 @@ M.bindings = {
       require("coach").open_card_at_cursor()
     end,
     mode = "n",
-    desc = "Coach: open Socratic Card (L1-L5)",
+    desc = "Coach: open Card or practice exercise at cursor (L1-L5)",
     layer_hint = "L0 left-hand bottom cluster (frequent)",
   },
   {
@@ -93,9 +93,35 @@ M.bindings = {
   },
 }
 
+-- Authoritative buffer-local actions for the reusable Coach Card window.
+-- Consumed directly by `coach/ui.lua` and `:CoachKeys` (no Shift/chord/MO(1) on frequent paths).
+M.card_actions = {
+  { key = "a", label = "[a] Answer/predict", footer = "[a] answer", desc = "Commit private prediction/mechanism or self-explain" },
+  { key = "v", label = "[v] Record check", footer = "[v] check", desc = "Record observed check (test/debugger/docs/self-report)" },
+  { key = "c", label = "[c] Change one thing", footer = "[c] next case", desc = "Advance to next variation after committing prediction" },
+  { key = "n", label = "[n] Next hint", footer = "[n] next", desc = "Advance hint level (asks to skip at L1 without prediction)" },
+  { key = "f", label = "[f] Reveal L5", footer = "[f] L5", desc = "Logged work L5 shortcut (confirm; work mode only)" },
+  { key = "!", label = "[!] Reveal L5", footer = "[!] L5", desc = "Legacy alias for logged work L5 shortcut (confirm)", legacy = true },
+  { key = "r", label = "[r] Diff apply", footer = "[r] apply", desc = "Preview unified diff apply (L5 work mode only)" },
+  { key = "d", label = "[d] Doc", footer = "[d] doc", desc = "Open checked Microsoft Learn reference (marks assisted)" },
+  { key = "k", label = "[k] Capture", footer = "[k] capture", desc = "Capture concept to local inbox" },
+  { key = "x", label = "[x] Dismiss", footer = "[x] dismiss", desc = "Dismiss occurrence, repo, or 30-day global mute" },
+  { key = "q", label = "[q] Close", footer = "[q] close", desc = "Close Coach card and restore focus" },
+  { key = "<Esc>", label = "<Esc> Close", footer = "<Esc> close", desc = "Close Coach card and restore focus", legacy = true },
+}
+
+local CARD_ACTION_BY_KEY = {}
+for _, row in ipairs(M.card_actions) do
+  CARD_ACTION_BY_KEY[row.key] = row
+end
+
+function M.card_action(key)
+  return CARD_ACTION_BY_KEY[key]
+end
+
 M.float_actions = {
-  { surface = "Socratic Card (<leader>mc)", keys = "[a] answer (rubric) | [n] next hint | [f]/[!] L5 work escape (confirm) | [r] diff apply (L5) | [d] doc | [k] capture | [x] dismiss | [q] close" },
-  { surface = "Diff Coach (<leader>md)", keys = "<CR> jump to line | [n] hint | ]/[ next/prev hunk | [d] doc | [s] Study Studio handoff | [x] dismiss | [q] close" },
+  { surface = "Coach Card (<leader>mc)", keys = "[a] answer/predict | [v] record check | [c] change one thing | [n] next hint | [f]/[!] L5 work escape (confirm) | [r] diff apply (L5) | [d] doc | [k] capture | [x] dismiss | [q] close" },
+  { surface = "Diff Coach (<leader>md)", keys = "<CR> jump to line | [n] hint | [j]/[p] or ]/[ next/prev hunk | [d] doc | [s] Study Studio handoff | [x] dismiss | [q] close" },
   { surface = "Mistake Ledger (<leader>ml)", keys = "[d] open top rule doc | [q] close" },
 }
 

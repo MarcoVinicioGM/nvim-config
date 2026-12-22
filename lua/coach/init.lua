@@ -9,6 +9,7 @@ local detectors = require("coach.detectors")
 local ladder = require("coach.ladder")
 local ledger = require("coach.ledger")
 local policy = require("coach.policy")
+local rules = require("coach.rules")
 local ui = require("coach.ui")
 local keymaps = require("coach.keymaps")
 
@@ -54,6 +55,15 @@ local function project_root_for(bufnr)
     local ok, root = pcall(vim.fs.root, bufnr, { ".git", ".sln", ".csproj", ".editorconfig" })
     if ok and root then
       return root
+    end
+  end
+  if vim.api.nvim_buf_is_valid(bufnr) then
+    local name = vim.api.nvim_buf_get_name(bufnr)
+    if type(name) == "string" and name ~= "" then
+      local dir = vim.fn.fnamemodify(name, ":p:h")
+      if dir and dir ~= "" then
+        return dir
+      end
     end
   end
   return vim.fn.getcwd()
@@ -339,12 +349,76 @@ end
 
 -- ==================== KEYMAP ACTIONS ====================
 
+--- Open (or reuse) a manual predictive practice exercise at the given buffer/line.
+--- Works without LSP, Tree-sitter parser, or Git.
+function M.open_practice_exercise(exercise_id, opts)
+  opts = opts or {}
+  local ex = rules.get_exercise(exercise_id)
+  if not ex then
+    vim.notify("Coach: unknown practice exercise '" .. tostring(exercise_id) .. "'", vim.log.levels.WARN)
+    return false, "unknown_exercise"
+  end
+
+  local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
+  local lnum = opts.lnum
+  if lnum == nil then
+    lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+  end
+
+  -- Reuse an existing open episode for this exercise at this exact line if present.
+  local existing = ladder.find_episode_at(bufnr, lnum, 0)
+  if existing and existing.rule_id == ex.id then
+    return ui.open_card(existing)
+  end
+
+  local root = opts.project_root or project_root_for(bufnr)
+  local ep = ladder.new_episode({
+    rule_id = ex.id,
+    topic_id = ex.topic_id,
+    unit_id = ex.unit_id,
+    origin = "manual",
+    cued = false,
+    source = "predictive",
+    bufnr = bufnr,
+    file_hash = file_hash_for(bufnr),
+    project_root = root,
+    lnum = lnum,
+    end_lnum = lnum,
+    mode = opts.mode,
+    now = opts.now,
+  })
+  ep = ladder.register_episode(bufnr, ep) or ep
+  return ui.open_card(ep)
+end
+
 --- Manual inspection at cursor (`<leader>mc`): never jumps to an unrelated distant episode.
-function M.open_card_at_cursor()
-  local bufnr = vim.api.nvim_get_current_buf()
-  local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+--- On a clean line without an active episode or finding, offers a tiny spoiler-free
+--- practice chooser (or opens an explicit exercise via `opts.exercise_id`) without requiring
+--- LSP, Tree-sitter parser, or Git.
+function M.open_card_at_cursor(opts)
+  opts = opts or {}
+  local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
+  local lnum = opts.lnum
+  if lnum == nil then
+    lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+  end
+
+  if type(opts.exercise_id) == "string" and opts.exercise_id ~= "" then
+    return M.open_practice_exercise(opts.exercise_id, {
+      bufnr = bufnr,
+      lnum = lnum,
+      project_root = opts.project_root,
+      mode = opts.mode,
+      now = opts.now,
+    })
+  end
+
   local ep = ladder.find_episode_at(bufnr, lnum, 0)
-  if not ep and is_csharp_buffer(bufnr) then
+  if ep then
+    return ui.open_card(ep)
+  end
+
+  if is_csharp_buffer(bufnr) then
     local manual = detectors.inspect_manual(bufnr, lnum, { coach_ns = ui.ns })
     if manual and manual.findings and #manual.findings > 0 then
       local f = manual.findings[1]
@@ -358,9 +432,29 @@ function M.open_card_at_cursor()
         reconcile = false,
       })
       ep = ladder.find_episode_at(bufnr, lnum, 0) or (eps and eps[1]) or nil
+      if ep then
+        return ui.open_card(ep)
+      end
     end
   end
-  ui.open_card(ep)
+
+  -- Clean line: never jump to an unrelated distant episode; offer tiny practice chooser.
+  return ui.open_practice_chooser({
+    bufnr = bufnr,
+    lnum = lnum,
+    project_root = opts.project_root or project_root_for(bufnr),
+    file_hash = file_hash_for(bufnr),
+    mode = opts.mode,
+    on_select = function(ex_id)
+      M.open_practice_exercise(ex_id, {
+        bufnr = bufnr,
+        lnum = lnum,
+        project_root = opts.project_root,
+        mode = opts.mode,
+        now = opts.now,
+      })
+    end,
+  })
 end
 
 function M.open_ledger()
@@ -575,9 +669,27 @@ local function register_commands()
     desc = "Mute Coach nudges (30m|session|off)",
   })
 
-  vim.api.nvim_create_user_command("CoachCard", function()
-    M.open_card_at_cursor()
-  end, { desc = "Open Coach Socratic card at cursor" })
+  vim.api.nvim_create_user_command("CoachCard", function(cmd)
+    local arg = vim.trim(cmd.args or "")
+    if arg ~= "" then
+      M.open_card_at_cursor({ exercise_id = arg })
+    else
+      M.open_card_at_cursor()
+    end
+  end, {
+    nargs = "?",
+    complete = function()
+      local out = {}
+      for _, ex in ipairs(rules.predictive_exercises()) do
+        table.insert(out, ex.id)
+        for _, alias in ipairs(ex.aliases or {}) do
+          table.insert(out, alias)
+        end
+      end
+      return out
+    end,
+    desc = "Open Coach card or practice exercise at cursor",
+  })
 
   vim.api.nvim_create_user_command("CoachLedger", function()
     M.open_ledger()
