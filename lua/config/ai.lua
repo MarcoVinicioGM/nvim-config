@@ -42,6 +42,22 @@ load_secrets()
 
 M.openrouter_key = os.getenv("OPENROUTER_API_KEY")
 
+-- Optional OpenAI-compatible endpoint override (offline / plane use):
+--   AI_API_BASE=http://127.0.0.1:8080/v1  (a local llama-server, Ollama, LM Studio...)
+--   AI_LOCAL_MODEL=<served model name>    (default "local"; llama-server accepts anything)
+-- When AI_API_BASE is set, ALL calls go there, no API key is required, and the
+-- "local" preset becomes the default model.
+M.api_base = (os.getenv("AI_API_BASE") or "https://openrouter.ai/api/v1"):gsub("/+$", "")
+M.local_mode = M.api_base ~= "https://openrouter.ai/api/v1"
+
+local function request_headers()
+  local headers = { ["Content-Type"] = "application/json" }
+  if M.openrouter_key and M.openrouter_key ~= "" then
+    headers["Authorization"] = "Bearer " .. M.openrouter_key
+  end
+  return headers
+end
+
 -- Model presets. Change slugs here to swap ALL AI calls.
 -- Speed note: GLM 5.3-flash has MANDATORY reasoning — it burns seconds and
 -- tokens thinking before the first content token, so it is the "deep" tier,
@@ -53,6 +69,11 @@ M.models = {
   deep = "z-ai/glm-5.3-flash", -- reasoning: explain/fix quality ($0.15/$0.50 per M)
 }
 M.default_model = "flash"
+
+if M.local_mode then
+  M.models["local"] = os.getenv("AI_LOCAL_MODEL") or "local"
+  M.default_model = "local"
+end
 
 -- General Parameters
 M.max_tokens = 4096
@@ -170,12 +191,9 @@ local function call_openrouter_stream(opts, model)
     tracked_callback(opts, model, nil, msg, nil)
   end
 
-  curl.post("https://openrouter.ai/api/v1/chat/completions", {
+  curl.post(M.api_base .. "/chat/completions", {
     body = vim.fn.json_encode(body),
-    headers = {
-      ["Authorization"] = "Bearer " .. (M.openrouter_key or ""),
-      ["Content-Type"] = "application/json",
-    },
+    headers = request_headers(),
     timeout = M.timeout,
     -- plenary.curl wires opts.stream straight into plenary Job's on_stdout:
     -- the callback fires on the libuv thread with (job_id, lines_table,
@@ -289,12 +307,9 @@ local function call_openrouter(opts, model)
     body.response_format = opts.response_format
   end
 
-  require("plenary.curl").post("https://openrouter.ai/api/v1/chat/completions", {
+  require("plenary.curl").post(M.api_base .. "/chat/completions", {
     body = vim.fn.json_encode(body),
-    headers = {
-      ["Authorization"] = "Bearer " .. (M.openrouter_key or ""),
-      ["Content-Type"] = "application/json",
-    },
+    headers = request_headers(),
     timeout = M.timeout,
     callback = vim.schedule_wrap(function(response)
       if response.status ~= 200 then
@@ -367,7 +382,7 @@ function M.call_ai(opts)
     vim.notify("call_ai requires a callback function", vim.log.levels.ERROR)
     return
   end
-  if not M.openrouter_key then
+  if not M.openrouter_key and not M.local_mode then
     opts.callback(nil, "OPENROUTER_API_KEY not set (add it to ~/.config/nvim/secrets.env)", nil)
     return
   end
