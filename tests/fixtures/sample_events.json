@@ -1,0 +1,14 @@
+[
+  {
+    "schema_version": 1,
+    "event_id": "fixture-0001",
+    "ts": "2026-12-21T20:30:00Z",
+    "project_hash": "000000000000",
+    "mode": "study",
+    "event_type": "hint_shown",
+    "rule_id": "CA2000",
+    "level": 1,
+    "max_level_viewed": 1,
+    "outcome": "open"
+  }
+]
