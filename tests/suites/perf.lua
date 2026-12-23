@@ -894,6 +894,154 @@ M.tests = {
       pcall(vim.api.nvim_buf_delete, buf, { force = true })
     end,
   },
+
+  {
+    name = "perf_rag_500_chunks_20_queries_and_v2_fallback",
+    fn = function(ctx)
+      local A = ctx.assert
+      local mentor = require("mentor-rag")
+      local orig_notify = vim.notify
+      vim.notify = function() end
+
+      local ok, err = pcall(function()
+        mentor.reset_state_for_tests()
+        local base = ctx.storage.path("p19-rag-perf")
+        local books_dir = vim.fs.joinpath(base, "books")
+        local index_path = vim.fs.joinpath(base, "mentor-rag-index.json")
+        local manifest_path = vim.fs.joinpath(books_dir, "manifest.json")
+        vim.fn.mkdir(books_dir, "p")
+
+        -- Build a synthetic corpus yielding 500 chunks of ~3000 chars each.
+        local topics = {
+          "disposal", "async", "nullability", "linq", "span",
+          "threading", "streams", "exceptions", "structs", "generics",
+        }
+        local sections = {}
+        local book_parts = {}
+        local filler_sentence = "C# memory management, deterministic resource ownership, runtime bounds checking, and compiler diagnostics guide safe maintainable software engineering across .NET libraries. "
+        local filler_block = string.rep(filler_sentence, 17) -- ~2850 chars per chunk
+
+        for i = 1, 500 do
+          local topic = topics[((i - 1) % #topics) + 1]
+          local sec_id = string.format("sec-%03d", i)
+          local heading = string.format("Section %03d %s pattern", i, topic)
+          table.insert(sections, {
+            section_id = sec_id,
+            heading = heading,
+            unit_ids = { "w01" },
+            topic_ids = { "general" },
+            locked = false,
+            spoiler_safe = true,
+          })
+          table.insert(
+            book_parts,
+            string.format(
+              "# %s\n\nTopic %s keyword_%03d explains %s behavior in detail. %s\n",
+              heading,
+              topic,
+              i,
+              topic,
+              filler_block
+            )
+          )
+        end
+
+        local manifest = {
+          schema_version = 1,
+          revision = "r-perf",
+          resources = {
+            ["corpus.md"] = {
+              resource_id = "res-corpus",
+              revision = "r-perf",
+              unit_ids = { "w01" },
+              sections = sections,
+            },
+          },
+        }
+        local function write_text(path, content)
+          vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+          local f = assert(io.open(path, "wb"))
+          f:write(content)
+          f:close()
+        end
+        write_text(vim.fs.joinpath(books_dir, "corpus.md"), table.concat(book_parts, "\n"))
+        write_text(manifest_path, vim.json.encode(manifest))
+
+        mentor.set_textbook_dir(books_dir)
+        mentor.set_index_path(index_path)
+        mentor.set_manifest_path(manifest_path)
+
+        -- Raise max_file_bytes for the synthetic single-file 500-chunk corpus (~1.5 MiB).
+        local idx, idx_err = mentor.index_textbooks({ max_file_bytes = 4 * 1024 * 1024, max_chunks = 600 })
+        A.truthy(idx ~= nil and idx_err == nil, "synthetic 500-chunk index built")
+        A.eq(idx.schema_version, 3, "index uses schema_version 3")
+        A.truthy(#idx.chunks >= 500, "at least 500 chunks indexed (got " .. tostring(#idx.chunks) .. ")")
+
+        local scope = { unit_id = "w01", revision = "r-perf", stage = "build" }
+        local queries = {}
+        for q = 1, 20 do
+          local target = ((q * 23) % 500) + 1
+          local topic = topics[((target - 1) % #topics) + 1]
+          table.insert(queries, string.format("%s keyword_%03d pattern", topic, target))
+        end
+
+        -- Warm reload from disk JSON so the benchmark tests the persisted v3 index.
+        mentor.reset_state_for_tests()
+        mentor.set_textbook_dir(books_dir)
+        mentor.set_index_path(index_path)
+        mentor.set_manifest_path(manifest_path)
+
+        -- Cold query loads index from disk.
+        local cold_t0 = ctx.clock.real_hrtime()
+        local cold_res = mentor.retrieve_authorized(queries[1], scope, { top_k = 3 })
+        local cold_ms = (ctx.clock.real_hrtime() - cold_t0) / 1e6
+        A.truthy(cold_res.ok, "cold query returned match on 500-chunk v3 index")
+
+        -- 20 warm queries on precomputed v3 vectors.
+        local samples = {}
+        for q = 1, 20 do
+          local t0 = ctx.clock.real_hrtime()
+          local r = mentor.retrieve_authorized(queries[q], scope, { top_k = 3 })
+          local ms = (ctx.clock.real_hrtime() - t0) / 1e6
+          A.truthy(r.ok, "query #" .. q .. " matched on 500-chunk index")
+          table.insert(samples, ms)
+        end
+        table.sort(samples)
+        local p50 = (samples[10] + samples[11]) / 2
+        local p95 = samples[19]
+        local max_ms = samples[20]
+        report_stat("RAG 500x3k (20 queries, v3)", {
+          cold_ms = cold_ms,
+          p50_ms = p50,
+          p95_ms = p95,
+          max_ms = max_ms,
+          count = 20,
+        })
+        A.truthy(p50 < 15.0, string.format("RAG 500-chunk median %.3fms must be < 15ms", p50))
+
+        -- Verify v2 index without vectors still works via lazy rebuild path.
+        local v2_idx = vim.deepcopy(idx)
+        v2_idx.schema_version = 2
+        for _, c in ipairs(v2_idx.chunks) do
+          c.vec = nil
+          c.norm = nil
+        end
+        local v2_r1 = mentor.retrieve_authorized(queries[2], scope, { index = v2_idx, top_k = 3 })
+        A.truthy(v2_r1.ok, "v2 index without vectors succeeds via lazy rebuild")
+        local v2_t0 = ctx.clock.real_hrtime()
+        local v2_r2 = mentor.retrieve_authorized(queries[3], scope, { index = v2_idx, top_k = 3 })
+        local v2_warm_ms = (ctx.clock.real_hrtime() - v2_t0) / 1e6
+        A.truthy(v2_r2.ok, "v2 index second query succeeds using lazily cached vectors")
+        A.truthy(v2_warm_ms < 15.0, string.format("v2 index warm query %.3fms must be < 15ms", v2_warm_ms))
+      end)
+
+      vim.notify = orig_notify
+      mentor.reset_state_for_tests()
+      if not ok then
+        error(err, 0)
+      end
+    end,
+  },
 }
 
 return M

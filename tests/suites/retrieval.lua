@@ -832,6 +832,209 @@ M.tests = {
       env.cleanup()
     end,
   },
+
+  {
+    name = "precomputed_v3_vectors_never_read_unauthorized_or_locked_chunks",
+    fn = function(ctx)
+      local A = ctx.assert
+      local env = setup_env(ctx, "v3_vectors_auth")
+      local mentor = require("mentor-rag")
+
+      local LOCKED_CANARY = "LOCKED_TOP_SCORE_V3_SENTINEL"
+      local NARROWED_CANARY = "SCOPE_NARROWED_PRECOMPUTED_SENTINEL"
+
+      local book = table.concat({
+        "# Reference Copy Basics",
+        "",
+        "Passing a reference parameter by value copies the reference slot pointing to the Shipment instance.",
+        "",
+        "# Narrowed Scope Section",
+        "",
+        "Shipment reference parameter value Shipment Shipment Shipment " .. NARROWED_CANARY,
+        "",
+        "# Locked Spoiler Section",
+        "",
+        "Shipment reference parameter value Shipment Shipment Shipment " .. LOCKED_CANARY,
+      }, "\n")
+
+      local manifest = {
+        schema_version = 1,
+        revision = "r9",
+        resources = {
+          ["guide.md"] = {
+            resource_id = "res-guide",
+            revision = "r9",
+            unit_ids = { "w01", "w02" },
+            sections = {
+              {
+                section_id = "sec-w01",
+                heading = "Reference Copy Basics",
+                unit_ids = { "w01" },
+                topic_ids = { "ref-by-value" },
+                locked = false,
+                spoiler_safe = true,
+              },
+              {
+                section_id = "sec-w02",
+                heading = "Narrowed Scope Section",
+                unit_ids = { "w02" },
+                topic_ids = { "ref-by-value" },
+                locked = false,
+                spoiler_safe = true,
+              },
+              {
+                section_id = "sec-locked",
+                heading = "Locked Spoiler Section",
+                unit_ids = { "w01" },
+                topic_ids = { "ref-by-value" },
+                locked = true,
+                spoiler_safe = false,
+              },
+            },
+          },
+        },
+      }
+
+      write_book_and_manifest(env, "guide.md", book, manifest)
+      local idx, idx_err = mentor.index_textbooks()
+      A.truthy(idx ~= nil and idx_err == nil, "index_textbooks succeeded")
+      A.eq(idx.schema_version, 3, "index persists schema_version 3")
+
+      -- Verify unlocked chunks have precomputed sparse vectors + norm, while locked chunk has none.
+      local vec_by_sec = {}
+      for _, c in ipairs(idx.chunks) do
+        vec_by_sec[c.section_id] = c
+      end
+      A.truthy(type(vec_by_sec["sec-w01"].vec) == "table" and (vec_by_sec["sec-w01"].norm or 0) > 0, "unlocked sec-w01 has precomputed vec + norm")
+      A.truthy(type(vec_by_sec["sec-w02"].vec) == "table" and (vec_by_sec["sec-w02"].norm or 0) > 0, "unlocked sec-w02 has precomputed vec + norm")
+      A.eq(vec_by_sec["sec-locked"].vec, nil, "locked chunk has no precomputed vector")
+
+      -- Attach a trap to sec-w02's precomputed vector AND a synthetic vector on sec-locked:
+      -- filtering MUST exclude both BEFORE scoring so their vectors are NEVER read!
+      local read_unauthorized = false
+      local trap_mt = {
+        __index = function()
+          read_unauthorized = true
+          error("unauthorized chunk vector was read!")
+        end,
+        __pairs = function()
+          read_unauthorized = true
+          error("unauthorized chunk vector was iterated!")
+        end,
+      }
+      local trapped_w02 = setmetatable({}, trap_mt)
+      local trapped_locked = setmetatable({}, trap_mt)
+      vec_by_sec["sec-w02"].vec = trapped_w02
+      vec_by_sec["sec-locked"].vec = trapped_locked
+
+      local res = mentor.retrieve_authorized(
+        "Shipment reference parameter value",
+        { unit_id = "w01", topic_id = "ref-by-value", revision = "r9", stage = "build" },
+        { index = idx, top_k = 5 }
+      )
+      A.eq(read_unauthorized, false, "unauthorized and locked chunk vectors must NEVER be read")
+      A.truthy(res.ok, "authorized w01 section returned")
+      A.eq(#res.chunks, 1, "only the single authorized section scored")
+      A.eq(res.chunk.section_id, "sec-w01")
+      A.falsy(res.chunk.text:find(LOCKED_CANARY, 1, true), "locked chunk never appears")
+      A.falsy(res.chunk.text:find(NARROWED_CANARY, 1, true), "narrowed-out chunk never appears")
+      A.eq(res.chunk.vec, nil, "returned chunk does not expose internal vec")
+
+      env.cleanup()
+    end,
+  },
+
+  {
+    name = "legacy_v2_index_lazy_vector_build_query_normalization_and_mentor_index_cmd",
+    fn = function(ctx)
+      local A = ctx.assert
+      local env = setup_env(ctx, "v2_compat_and_cmd")
+      local mentor = require("mentor-rag")
+
+      local manifest = {
+        schema_version = 1,
+        revision = "r3",
+        resources = {
+          ["io-guide.md"] = {
+            resource_id = "res-io",
+            revision = "r3",
+            unit_ids = { "w01" },
+            sections = {
+              {
+                section_id = "sec-stream",
+                heading = "Stream Disposal",
+                unit_ids = { "w01" },
+                topic_ids = { "disposal" },
+                locked = false,
+                spoiler_safe = true,
+              },
+            },
+          },
+        },
+      }
+      write_file(env.manifest_path, vim.json.encode(manifest))
+
+      -- Write a legacy v2 index JSON file WITHOUT precomputed chunk vectors.
+      local v2_index = {
+        schema_version = 2,
+        manifest_revision = "r3",
+        has_manifest = true,
+        chunks = {
+          {
+            source = "io-guide.md",
+            heading = "Stream Disposal",
+            section_id = "sec-stream",
+            resource_id = "res-io",
+            revision = "r3",
+            unit_ids = { "w01" },
+            topic_ids = { "disposal" },
+            locked = false,
+            spoiler_safe = true,
+            text = "Always dispose a stream writer deterministically with a using statement so file handles flush cleanly.",
+          },
+        },
+        vocab = { dispose = 1, stream = 2, writer = 3, deterministically = 4, using = 5, statement = 6, file = 7, handles = 8, flush = 9, cleanly = 10 },
+        df = { dispose = 1, stream = 1, writer = 1, deterministically = 1, using = 1, statement = 1, file = 1, handles = 1, flush = 1, cleanly = 1 },
+        n = 1,
+      }
+      write_file(env.index_path, vim.json.encode(v2_index))
+
+      -- CamelCase query "StreamWriter" normalizes to match "stream" + "writer" on a v2 index.
+      local res = mentor.retrieve_authorized(
+        "StreamWriter",
+        { unit_id = "w01", topic_id = "disposal", revision = "r3" },
+        { top_k = 1 }
+      )
+      A.truthy(res.ok, "legacy v2 index works via lazy vector build + query normalization")
+      A.eq(res.chunk.section_id, "sec-stream")
+
+      -- Register :MentorIndex via lua/plugins/mentor.lua and test both valid and missing dirs.
+      local mentor_spec = dofile(vim.fs.joinpath(ctx.root, "lua", "plugins", "mentor.lua"))
+      mentor_spec[1].config(nil, mentor_spec[1].opts)
+      A.truthy(vim.fn.exists(":MentorIndex") == 2, ":MentorIndex user command must be registered")
+
+      write_file(vim.fs.joinpath(env.books, "io-guide.md"), "# Stream Disposal\n\nDispose stream writer with using statement cleanly.\n")
+      local start_idx = #env.notifications + 1
+      vim.cmd("MentorIndex")
+      local indexed_ok = false
+      for i = start_idx, #env.notifications do
+        if env.notifications[i].msg:match("Indexed %d+ chunks") then
+          indexed_ok = true
+        end
+      end
+      A.truthy(indexed_ok, ":MentorIndex rebuilds index and prints chunk count")
+
+      -- Missing textbook dir: clean INFO message, no crash, no ERROR toast.
+      mentor.set_textbook_dir(vim.fs.joinpath(env.base, "does-not-exist"))
+      local miss_start = #env.notifications + 1
+      vim.cmd("MentorIndex")
+      for i = miss_start, #env.notifications do
+        A.neq(env.notifications[i].level, vim.log.levels.ERROR, "missing textbook dir must not emit ERROR toast")
+      end
+
+      env.cleanup()
+    end,
+  },
 }
 
 return M

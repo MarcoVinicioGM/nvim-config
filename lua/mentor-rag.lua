@@ -18,14 +18,15 @@ local config = {
   top_k = 3,
   card_top_k = 1,
   candidates = 10, -- TF-IDF prefilter width
-  similarity_threshold = 0.25,
-  model = "micro", -- explicit personal-work AI calls only; NEVER used for retrieval fallback
+  similarity_threshold = 0.08, -- tuned for normalized short queries against 3k-char chunks
+  model = nil, -- auto tier via config.ai.pick_tier (explicit personal-work AI calls only; NEVER retrieval fallback)
 }
 
 local state = {
   index = nil,
   manifest = nil,
   manifest_loaded_path = nil,
+  manifest_loaded_raw = nil,
   last_retrieved = nil,
   last_retrieved_origin = nil,
   last_retrieved_episode = nil,
@@ -129,6 +130,7 @@ function M.set_textbook_dir(dir)
     config.textbook_dir = dir
     state.manifest = nil
     state.manifest_loaded_path = nil
+    state.manifest_loaded_raw = nil
   end
 end
 
@@ -143,6 +145,7 @@ function M.set_manifest_path(path)
   config.manifest_path = (type(path) == "string" and path ~= "") and path or nil
   state.manifest = nil
   state.manifest_loaded_path = nil
+  state.manifest_loaded_raw = nil
 end
 
 function M.set_config(overrides)
@@ -160,6 +163,7 @@ function M.set_config(overrides)
   if overrides.manifest_path ~= nil or overrides.textbook_dir ~= nil then
     state.manifest = nil
     state.manifest_loaded_path = nil
+    state.manifest_loaded_raw = nil
   end
 end
 
@@ -172,12 +176,14 @@ function M.reset_state_for_tests()
   state.index = nil
   state.manifest = nil
   state.manifest_loaded_path = nil
+  state.manifest_loaded_raw = nil
   state.request_id = 0
   config.textbook_dir = vim.fs.joinpath(vim.fn.stdpath("config"), "mentor-textbooks")
   config.index_path = vim.fs.joinpath(vim.fn.stdpath("data"), "mentor-rag-index.json")
   config.manifest_path = nil
-  config.similarity_threshold = 0.25
+  config.similarity_threshold = 0.08
   config.max_excerpt_chars = 400
+  config.model = nil
 end
 
 local function redirect_study_to_card(origin)
@@ -215,7 +221,7 @@ local function authorize_or_block(origin, action_label)
       redirect_study_to_card(origin)
     else
       vim.notify(
-        "Mentor request blocked by policy: " .. tostring(auth.reason),
+        "Mentor request blocked by policy: " .. policy.format_denial_reason(auth.reason),
         vim.log.levels.WARN,
         { title = "Mentor Policy" }
       )
@@ -395,6 +401,45 @@ function TFIDF.build_vocab(documents)
   return vocab, df, #documents
 end
 
+--- Light query-side normalization: splits camelCase/PascalCase and underscores while
+--- keeping original tokens intact so short queries match both identifiers and prose.
+local function normalize_query(query)
+  if type(query) ~= "string" or query == "" then
+    return ""
+  end
+  local q = clean_text(query)
+  local expanded = q:gsub("([a-z0-9])([A-Z])", "%1 %2"):gsub("_", " ")
+  if expanded ~= q then
+    return q .. " " .. expanded
+  end
+  return q
+end
+
+--- Compute a unit-normalized sparse TF-IDF vector keyed by string term (JSON-safe)
+--- plus the pre-normalization L2 norm.
+function TFIDF.vectorize_map(text, vocab, df, n)
+  local tf, vec, mag_sq = {}, {}, 0
+  for _, t in ipairs(TFIDF.tokenize(text)) do
+    tf[t] = (tf[t] or 0) + 1
+  end
+  for w, f in pairs(tf) do
+    local doc_freq = df and df[w]
+    if doc_freq and (not vocab or vocab[w]) then
+      -- Smoothed IDF ensures single-chunk authorized subsets still score non-zero on exact overlap.
+      local val = f * (math.log((n + 1) / (doc_freq + 1)) + 1)
+      vec[w] = val
+      mag_sq = mag_sq + val * val
+    end
+  end
+  local norm = math.sqrt(mag_sq)
+  if norm > 0 then
+    for w, v in pairs(vec) do
+      vec[w] = v / norm
+    end
+  end
+  return vec, norm
+end
+
 function TFIDF.vectorize(text, vocab, df, n)
   local tf, vec, mag = {}, {}, 0
   for _, t in ipairs(TFIDF.tokenize(text)) do
@@ -418,16 +463,59 @@ function TFIDF.vectorize(text, vocab, df, n)
 end
 
 function TFIDF.cosine_similarity(v1, v2)
+  if type(v1) ~= "table" or type(v2) ~= "table" then
+    return 0
+  end
   local dot = 0
-  for i, v in pairs(v1) do
-    if v2[i] then
-      dot = dot + v * v2[i]
+  for k, v in pairs(v1) do
+    local v2k = v2[k]
+    if v2k then
+      dot = dot + v * v2k
     end
   end
   return dot
 end
 
 -- ==================== MANIFEST & SCOPE ====================
+
+-- Weak-keyed lookup cache for O(1) section resolution per resource_meta table.
+local section_index_cache = setmetatable({}, { __mode = "k" })
+
+local function get_section_index(resource_meta)
+  if type(resource_meta) ~= "table" or type(resource_meta.sections) ~= "table" then
+    return nil
+  end
+  local cached = section_index_cache[resource_meta]
+  if cached and cached.sections_ref == resource_meta.sections then
+    return cached
+  end
+  local by_id = {}
+  local by_heading = {}
+  local has_any = false
+  for k, sec in pairs(resource_meta.sections) do
+    if type(sec) == "table" then
+      has_any = true
+      local sid = sec.section_id or (type(k) == "string" and k or nil)
+      if sid and by_id[sid] == nil then
+        by_id[sid] = sec
+      end
+      if type(sec.heading) == "string" then
+        local sh = sec.heading:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if by_heading[sh] == nil then
+          by_heading[sh] = sec
+        end
+      end
+    end
+  end
+  local entry = {
+    sections_ref = resource_meta.sections,
+    by_id = by_id,
+    by_heading = by_heading,
+    has_any = has_any,
+  }
+  section_index_cache[resource_meta] = entry
+  return entry
+end
 
 local function load_manifest(opts)
   opts = opts or {}
@@ -438,20 +526,28 @@ local function load_manifest(opts)
     return opts.manifest, nil
   end
   local path = effective_manifest_path(opts.manifest_path)
-  if vim.fn.filereadable(path) == 0 then
+  local fd = io.open(path, "rb")
+  if not fd then
+    state.manifest = nil
+    state.manifest_loaded_path = nil
+    state.manifest_loaded_raw = nil
     return nil, "missing_manifest"
   end
-  local ok_read, lines = pcall(vim.fn.readfile, path)
-  if not ok_read or type(lines) ~= "table" then
-    return nil, "missing_manifest"
+  local raw = fd:read("*a")
+  fd:close()
+  if type(raw) ~= "string" or raw == "" then
+    return nil, "invalid_manifest"
   end
-  local raw = table.concat(lines, "\n")
+  if state.manifest and state.manifest_loaded_path == path and state.manifest_loaded_raw == raw then
+    return state.manifest, nil
+  end
   local ok_dec, data = pcall(vim.json.decode, raw)
   if not ok_dec or type(data) ~= "table" or type(data.resources) ~= "table" then
     return nil, "invalid_manifest"
   end
   state.manifest = data
   state.manifest_loaded_path = path
+  state.manifest_loaded_raw = raw
   return data, nil
 end
 
@@ -476,27 +572,21 @@ local function find_resource_meta(manifest, source, resource_id)
 end
 
 local function find_section_meta(resource_meta, section_id, heading)
-  if type(resource_meta) ~= "table" or type(resource_meta.sections) ~= "table" then
+  local idx = get_section_index(resource_meta)
+  if not idx or not idx.has_any then
     return nil
   end
-  local norm_heading = type(heading) == "string" and heading:lower():gsub("^%s+", ""):gsub("%s+$", "") or nil
-  local slug_heading = type(heading) == "string" and slugify_heading(heading) or nil
-  -- Support both map-keyed and array-style `sections`.
-  for k, sec in pairs(resource_meta.sections) do
-    if type(sec) == "table" then
-      local sid = sec.section_id or (type(k) == "string" and k or nil)
-      if section_id and sid and sid == section_id then
-        return sec
-      end
-      if norm_heading and type(sec.heading) == "string" then
-        local sh = sec.heading:lower():gsub("^%s+", ""):gsub("%s+$", "")
-        if sh == norm_heading then
-          return sec
-        end
-      end
-      if slug_heading and sid and sid == slug_heading then
-        return sec
-      end
+  if section_id and idx.by_id[section_id] then
+    return idx.by_id[section_id]
+  end
+  if type(heading) == "string" and heading ~= "" then
+    local norm_heading = heading:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if idx.by_heading[norm_heading] then
+      return idx.by_heading[norm_heading]
+    end
+    local slug_heading = slugify_heading(heading)
+    if idx.by_id[slug_heading] then
+      return idx.by_id[slug_heading]
     end
   end
   return nil
@@ -566,9 +656,52 @@ local function sets_intersect(set_a, set_b)
   return false
 end
 
+local function list_matches_set(val, target_set)
+  if type(val) ~= "table" then
+    return false
+  end
+  for k, v in pairs(val) do
+    if type(k) == "number" then
+      if type(v) == "string" and target_set[v] == true then
+        return true
+      end
+    elseif v == true and target_set[k] == true then
+      return true
+    end
+  end
+  return false
+end
+
+local function prepare_scope_sets(scope)
+  if type(scope) ~= "table" then
+    return nil
+  end
+  local ok_units = nil
+  if scope.unit_id and scope.unit_id ~= "" then
+    ok_units = { [scope.unit_id] = true }
+    local prereqs = normalize_list_to_set(scope.prerequisites)
+    if prereqs then
+      for u, _ in pairs(prereqs) do
+        ok_units[u] = true
+      end
+    end
+  end
+  local wanted_topics = normalize_list_to_set(scope.topics)
+  if scope.topic_id and scope.topic_id ~= "" then
+    wanted_topics = wanted_topics or {}
+    wanted_topics[scope.topic_id] = true
+  end
+  return {
+    allowed_res = normalize_list_to_set(scope.allowed_resource_ids or scope.resources),
+    allowed_sec = normalize_list_to_set(scope.allowed_section_ids or scope.sections),
+    ok_units = ok_units,
+    wanted_topics = wanted_topics,
+  }
+end
+
 --- Authorize a single chunk BEFORE TF-IDF scoring.
 --- Returns (true, enriched_chunk) or (false, reason).
-local function authorize_chunk(chunk, scope, manifest, opts)
+local function authorize_chunk(chunk, scope, manifest, opts, pre_sets)
   opts = opts or {}
   if type(chunk) ~= "table" or type(chunk.text) ~= "string" or chunk.text == "" then
     return false, "invalid_chunk"
@@ -608,9 +741,10 @@ local function authorize_chunk(chunk, scope, manifest, opts)
     return false, "locked_resource"
   end
 
+  local sec_idx = get_section_index(res_meta)
   local sec_meta = find_section_meta(res_meta, chunk.section_id, chunk.heading)
   -- Fail-closed: if the manifest enumerates sections for a resource, unlisted headings are denied.
-  if type(res_meta.sections) == "table" and next(res_meta.sections) ~= nil then
+  if sec_idx and sec_idx.has_any then
     if not sec_meta then
       return false, "unauthorized_section"
     end
@@ -623,15 +757,12 @@ local function authorize_chunk(chunk, scope, manifest, opts)
   local eff_section_id = (sec_meta and sec_meta.section_id) or chunk.section_id or slugify_heading(chunk.heading)
   local eff_heading = (sec_meta and sec_meta.heading) or chunk.heading or eff_section_id
   local eff_rev = (sec_meta and sec_meta.revision) or res_meta.revision or manifest.revision or chunk.revision
-  local eff_units = normalize_list_to_set(
-    (sec_meta and sec_meta.unit_ids) or res_meta.unit_ids or chunk.unit_ids
-  )
-  local eff_topics = normalize_list_to_set(
-    (sec_meta and sec_meta.topic_ids) or res_meta.topic_ids or chunk.topic_ids
-  )
+  local raw_units = (sec_meta and sec_meta.unit_ids) or res_meta.unit_ids or chunk.unit_ids
+  local raw_topics = (sec_meta and sec_meta.topic_ids) or res_meta.topic_ids or chunk.topic_ids
   local eff_doc_url = (sec_meta and sec_meta.doc_url) or res_meta.doc_url or chunk.doc_url
 
   if type(scope) == "table" then
+    local sets = pre_sets or prepare_scope_sets(scope)
     -- Revision pinning: discard stale results on scope or manifest revision change.
     if scope.revision and scope.revision ~= "" then
       if eff_rev and eff_rev ~= scope.revision then
@@ -643,40 +774,26 @@ local function authorize_chunk(chunk, scope, manifest, opts)
     end
 
     -- Explicit allowed resource IDs allowlist.
-    local allowed_res = normalize_list_to_set(scope.allowed_resource_ids or scope.resources)
-    if allowed_res and not allowed_res[eff_resource_id] and not allowed_res[chunk.source] then
+    if sets.allowed_res and not sets.allowed_res[eff_resource_id] and not sets.allowed_res[chunk.source] then
       return false, "resource_out_of_scope"
     end
 
     -- Explicit allowed section IDs allowlist.
-    local allowed_sec = normalize_list_to_set(scope.allowed_section_ids or scope.sections)
-    if allowed_sec and not allowed_sec[eff_section_id] then
+    if sets.allowed_sec and not sets.allowed_sec[eff_section_id] then
       return false, "section_out_of_scope"
     end
 
     -- Unit + approved prerequisites intersection.
-    if scope.unit_id and scope.unit_id ~= "" then
-      local ok_units = { [scope.unit_id] = true }
-      local prereqs = normalize_list_to_set(scope.prerequisites)
-      if prereqs then
-        for u, _ in pairs(prereqs) do
-          ok_units[u] = true
-        end
-      end
-      if not eff_units or not sets_intersect(eff_units, ok_units) then
+    if sets.ok_units then
+      if not list_matches_set(raw_units, sets.ok_units) then
         return false, "unit_out_of_scope"
       end
     end
 
     -- Topic intersection (when chunk/section restricts topics, or caller requires explicit topic match).
-    local wanted_topics = normalize_list_to_set(scope.topics)
-    if scope.topic_id and scope.topic_id ~= "" then
-      wanted_topics = wanted_topics or {}
-      wanted_topics[scope.topic_id] = true
-    end
-    if wanted_topics then
-      if eff_topics then
-        if not sets_intersect(eff_topics, wanted_topics) then
+    if sets.wanted_topics then
+      if type(raw_topics) == "table" and next(raw_topics) ~= nil then
+        if not list_matches_set(raw_topics, sets.wanted_topics) then
           return false, "topic_out_of_scope"
         end
       elseif scope.require_topic == true then
@@ -692,9 +809,12 @@ local function authorize_chunk(chunk, scope, manifest, opts)
     section_id = eff_section_id,
     resource_id = eff_resource_id,
     revision = eff_rev,
-    unit_ids = set_to_sorted_list(eff_units),
-    topic_ids = set_to_sorted_list(eff_topics),
+    unit_ids = raw_units,
+    topic_ids = raw_topics,
     doc_url = eff_doc_url,
+    vec = chunk.vec,
+    norm = chunk.norm,
+    _src_chunk = chunk,
     locked = false,
     spoiler_safe = true,
   }
@@ -705,8 +825,9 @@ local function filter_authorized_chunks(chunks, scope, manifest, opts)
   local authorized = {}
   local filtered_out = 0
   local deny_counts = {}
+  local pre_sets = prepare_scope_sets(scope)
   for _, c in ipairs(chunks or {}) do
-    local ok, res = authorize_chunk(c, scope, manifest, opts)
+    local ok, res = authorize_chunk(c, scope, manifest, opts, pre_sets)
     if ok then
       table.insert(authorized, res)
     else
@@ -872,17 +993,26 @@ function M.index_textbooks(opts)
     end
   end
 
-  -- Only persist unlocked chunk metadata + vocab/DF stats (never sparse integer vector arrays
-  -- that vim.json.encode rejects). Scoring ALWAYS builds fresh vectors strictly over the
-  -- pre-filtered authorized subset at query time.
+  -- Build vocab/DF stats and precompute JSON-safe sparse TF-IDF vectors (term -> weight + norm)
+  -- strictly for unlocked chunks (locked chunks NEVER enter vocab or get vectors).
   local texts = {}
   for _, c in ipairs(all_chunks) do
-    table.insert(texts, c.locked and "" or c.text)
+    table.insert(texts, (c.locked or c.spoiler_safe == false) and "" or c.text)
   end
   local vocab, df, n = TFIDF.build_vocab(texts)
+  for _, c in ipairs(all_chunks) do
+    if c.locked or c.spoiler_safe == false then
+      c.vec = nil
+      c.norm = nil
+    else
+      local vec, norm = TFIDF.vectorize_map(c.text, vocab, df, n)
+      c.vec = vec
+      c.norm = norm
+    end
+  end
 
   state.index = {
-    schema_version = 2,
+    schema_version = 3,
     manifest_revision = manifest and manifest.revision or nil,
     has_manifest = (manifest ~= nil),
     chunks = all_chunks,
@@ -926,21 +1056,61 @@ end
 
 -- ==================== PRE-FILTERED TF-IDF SCORING ====================
 
-local function score_authorized_chunks(query, authorized_chunks, k, threshold)
+local function ensure_index_stats(idx, authorized_chunks)
+  if type(idx) == "table" and type(idx.vocab) == "table" and type(idx.df) == "table" and type(idx.n) == "number" and idx.n > 0 then
+    return idx.vocab, idx.df, idx.n
+  end
+  -- Backward compatibility for legacy v1/v2 or partial in-memory indexes lacking vocab/df/n.
+  local texts = {}
+  local src = (type(idx) == "table" and type(idx.chunks) == "table" and #idx.chunks > 0) and idx.chunks or authorized_chunks
+  for _, c in ipairs(src or {}) do
+    if type(c) == "table" and not c.locked and c.spoiler_safe ~= false and type(c.text) == "string" then
+      table.insert(texts, c.text)
+    else
+      table.insert(texts, "")
+    end
+  end
+  local vocab, df, n = TFIDF.build_vocab(texts)
+  if type(idx) == "table" then
+    idx.vocab = vocab
+    idx.df = df
+    idx.n = n
+  end
+  return vocab, df, n
+end
+
+local function score_authorized_chunks(query, authorized_chunks, k, threshold, idx)
   if not authorized_chunks or #authorized_chunks == 0 then
     return {}
   end
-  local texts = {}
-  for _, c in ipairs(authorized_chunks) do
-    table.insert(texts, c.text)
+  local vocab, df, n = ensure_index_stats(idx, authorized_chunks)
+  local qv = TFIDF.vectorize_map(normalize_query(query), vocab, df, n)
+  if next(qv) == nil then
+    return {}
   end
-  local vocab, df, n = TFIDF.build_vocab(texts)
-  local qv = TFIDF.vectorize(query, vocab, df, n)
+
   local min_score = (threshold ~= nil) and threshold or config.similarity_threshold
   local sims = {}
-  for i, doc_text in ipairs(texts) do
-    local cv = TFIDF.vectorize(doc_text, vocab, df, n)
-    local s = TFIDF.cosine_similarity(qv, cv)
+  for i, c in ipairs(authorized_chunks) do
+    local cv = c.vec
+    if type(cv) ~= "table" then
+      -- Lazy backward-compatible vectorization for v1/v2 indexes (strictly on authorized chunks only).
+      local norm
+      cv, norm = TFIDF.vectorize_map(c.text, vocab, df, n)
+      c.vec = cv
+      c.norm = norm
+      if type(c._src_chunk) == "table" then
+        c._src_chunk.vec = cv
+        c._src_chunk.norm = norm
+      end
+    end
+    local s = 0
+    for term, qw in pairs(qv) do
+      local cw = cv[term]
+      if cw then
+        s = s + qw * cw
+      end
+    end
     if s > 0 and s >= min_score then
       table.insert(sims, { idx = i, score = s })
     end
@@ -1080,7 +1250,7 @@ function M.retrieve_authorized(query, scope, opts)
   end
 
   local top_k = opts.top_k or config.card_top_k
-  local scored = score_authorized_chunks(query, authorized, top_k, opts.similarity_threshold)
+  local scored = score_authorized_chunks(query, authorized, top_k, opts.similarity_threshold, idx)
   if #scored == 0 then
     return {
       ok = false,
@@ -1314,7 +1484,7 @@ local function retrieve(query, callback)
   local authorized = filter_authorized_chunks(idx.chunks, scope, manifest, {
     require_manifest = (manifest ~= nil),
   })
-  local candidates = score_authorized_chunks(query, authorized, config.candidates, config.similarity_threshold)
+  local candidates = score_authorized_chunks(query, authorized, config.candidates, config.similarity_threshold, idx)
   local top = vim.list_slice(candidates, 1, math.min(config.top_k, #candidates))
   callback(top)
 end
@@ -1330,7 +1500,11 @@ local function write_mentor_lines(lines, title, footer, origin, opts)
     })
     if not live.allowed then
       scrub_output(live.reason)
-      vim.notify("Mentor display blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Mentor Policy" })
+      vim.notify(
+        "Mentor display blocked by policy: " .. policy.format_denial_reason(live.reason),
+        vim.log.levels.WARN,
+        { title = "Mentor Policy" }
+      )
       return false, live.reason
     end
   end
@@ -1603,7 +1777,7 @@ function M.show_retrieved(opts)
   if not live.allowed then
     scrub_output(live.reason)
     vim.notify(
-      "Mentor retrieved chunks blocked by policy: " .. tostring(live.reason),
+      "Mentor retrieved chunks blocked by policy: " .. policy.format_denial_reason(live.reason),
       vim.log.levels.WARN,
       { title = "Mentor Policy" }
     )
@@ -1743,7 +1917,7 @@ function M.toggle_window()
   if not live.allowed then
     scrub_output(live.reason)
     vim.notify(
-      "Mentor reopen blocked by policy: " .. tostring(live.reason),
+      "Mentor reopen blocked by policy: " .. policy.format_denial_reason(live.reason),
       vim.log.levels.WARN,
       { title = "Mentor Policy" }
     )

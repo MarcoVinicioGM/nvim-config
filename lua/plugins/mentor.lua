@@ -16,6 +16,7 @@ return {
     dir = vim.fn.stdpath("config") .. "/lua",
     name = "mentor-rag",
     dependencies = { "nvim-lua/plenary.nvim" },
+    cmd = { "MentorIndex" },
     keys = mentor_keys(),
     opts = {
       -- Bounded on-request local index inside stdpath("data"); manifest lives in textbook_dir.
@@ -26,6 +27,13 @@ return {
       if ok and type(mentor.set_config) == "function" and type(opts) == "table" then
         mentor.set_config(opts)
       end
+      vim.api.nvim_create_user_command("MentorIndex", function()
+        local m = require("mentor-rag")
+        local idx, err = m.index_textbooks()
+        if not idx and err ~= "missing_books" then
+          vim.notify("MentorIndex: " .. tostring(err), vim.log.levels.WARN, { title = "Mentor" })
+        end
+      end, { desc = "Rebuild Mentor local textbook TF-IDF index" })
     end,
   },
 }
