@@ -33,7 +33,7 @@ return {
         function()
           require("gitlinker").get_buf_range_url("n", {
             action_callback = function(url)
-              vim.fn.system({ "open", url })
+              vim.ui.open(url)
               vim.notify("Opened in browser: " .. url)
             end,
           })
