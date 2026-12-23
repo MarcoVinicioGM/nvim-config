@@ -1770,7 +1770,7 @@ function M.fetch_escalation(ep, target_level, code_snippet, opts, cb)
     end
   end
 
-  local model_tier = opts.model or "flash"
+  local model_tier = opts.model or "deep"
   local endpoint = opts.endpoint or policy.get_setting("AI_API_BASE") or "https://openrouter.ai/api/v1"
   local cache_opts = {
     canonical_root = (bound_origin and bound_origin.canonical_root) or ep.canonical_root or ep.project_root,

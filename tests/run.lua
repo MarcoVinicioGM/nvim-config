@@ -116,6 +116,11 @@ local SUITES = {
     module = "suites.perf",
     desc = "P19: mw delayed-check replaces weekly alias, quiet week insufficient evidence, old assisted prediction next action, cached aggregates for mw/health/lualine, missing provider specific reasons, path portability, precognition default off, cold/warm <5ms budgets",
   },
+  {
+    name = "routing",
+    module = "suites.routing",
+    desc = "Model slugs, deterministic automatic tier selection (pick_tier/resolve_tier), loopback local forcing, and caller auto-routing",
+  },
 }
 
 local function suite_index()

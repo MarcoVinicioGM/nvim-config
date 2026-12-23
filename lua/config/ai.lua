@@ -31,16 +31,49 @@ local internal = {
 }
 
 -- Model presets. Change slugs here to swap ALL AI calls.
--- Speed note: GLM 5.3-flash has MANDATORY reasoning — it burns seconds and
--- tokens thinking before the first content token, so it is the "deep" tier,
--- not the default. The fast tiers are non-reasoning models that start
--- streaming instantly.
+-- Keep preset keys (micro / flash / deep / local) stable for coach/policy.lua and ledger validation.
 M.models = {
-  micro = "openai/gpt-oss-20b", -- cheapest: commit msgs, docstrings ($0.03/$0.13 per M)
-  flash = "qwen/qwen3-coder-30b-a3b-instruct", -- instant, code-tuned ($0.07/$0.28 per M)
-  deep = "z-ai/glm-5.3-flash", -- reasoning: explain/fix quality ($0.15/$0.50 per M)
+  micro = "openai/gpt-oss-20b", -- cheapest: tiny deterministic ops (commit msgs, docstrings)
+  flash = "deepseek/deepseek-v4.1-flash-1214", -- default fast/coding tier
+  deep = "deepseek/deepseek-v4-pro", -- reasoning tier: large/complex inputs or explicit escalation
 }
 M.default_model = "flash"
+
+-- Deterministic automatic tier selection thresholds (pure Lua, zero network/timers).
+--   Tier  | Condition
+--   ------+----------------------------------------------------------------------
+--   local | Always forced when api_base resolves to a loopback endpoint.
+--   micro | Tiny deterministic ops ("Commit Message", "Docstring") with
+--         | total_chars <= micro_max_chars (~1k est. tokens).
+--   deep  | Large inputs (total_chars > deep_min_chars, ~3k+ est. tokens),
+--         | explicitly reasoning-class ops ("Deep", "Coach ... L4/L5"), or
+--         | Explain/Fix/Review ops with long/complex inputs (>= reasoning_deep_min_chars
+--         | or existing code + fix/rewrite instruction >= reasoning_code_min_chars).
+--   flash | Default fast/coding tier for all other modest requests.
+M.tier_policy = {
+  chars_per_token = 4,
+  micro_max_chars = 4000,
+  deep_min_chars = 12000,
+  reasoning_deep_min_chars = 6000,
+  reasoning_code_min_chars = 3500,
+  micro_operations = {
+    ["commit message"] = true,
+    ["docstring"] = true,
+  },
+  explicit_deep_operations = {
+    ["deep"] = true,
+    ["coach l4"] = true,
+    ["coach l5"] = true,
+    ["coach l4-l5"] = true,
+  },
+  reasoning_operations = {
+    ["explain"] = true,
+    ["explain/fix"] = true,
+    ["fix"] = true,
+    ["review"] = true,
+    ["mentor review"] = true,
+  },
+}
 
 -- General & bounded request parameters
 M.max_tokens = 4096
@@ -206,8 +239,139 @@ end
 M.refresh_config()
 
 -- ============================================================================
--- MODEL RESOLUTION
+-- AUTOMATIC TIER SELECTION & MODEL RESOLUTION
 -- ============================================================================
+
+local PRESET_TIERS = {
+  micro = true,
+  flash = true,
+  deep = true,
+  ["local"] = true,
+}
+
+local function is_loopback_opts(opts)
+  if opts and opts.force_local_model then
+    return true
+  end
+  local base = effective_api_base(opts)
+  local dest = policy.classify_ai_destination(base, "/chat/completions")
+  return dest.force_local_model == true
+end
+
+local function normalize_operation(op)
+  if type(op) ~= "string" then
+    return ""
+  end
+  return (op:lower():gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function has_code_and_rewrite(prompt, context, op)
+  local p = type(prompt) == "string" and prompt or ""
+  local c = type(context) == "string" and context or ""
+  local has_code = (c ~= "") or (p:find("```", 1, true) ~= nil)
+  if not has_code then
+    local nl = 0
+    for _ in p:gmatch("\n") do
+      nl = nl + 1
+      if nl >= 6 then
+        has_code = true
+        break
+      end
+    end
+  end
+  if not has_code then
+    return false
+  end
+  local low = p:lower()
+  if
+    op:find("fix", 1, true)
+    or op:find("refactor", 1, true)
+    or op:find("review", 1, true)
+    or low:find("fix", 1, true)
+    or low:find("rewrite", 1, true)
+    or low:find("refactor", 1, true)
+    or low:find("error:", 1, true)
+    or low:find("root cause", 1, true)
+    or low:find("diagnosis", 1, true)
+  then
+    return true
+  end
+  return false
+end
+
+--- Deterministic automatic tier selection over input size, operation kind, and complexity.
+--- Pure Lua: zero network, zero timers.
+function M.pick_tier(opts)
+  opts = opts or {}
+  if is_loopback_opts(opts) then
+    return "local"
+  end
+
+  if type(opts.model) == "string" and opts.model ~= "" and opts.model ~= "auto" then
+    if PRESET_TIERS[opts.model] then
+      return opts.model
+    end
+  end
+
+  local tp = M.tier_policy
+  local prompt = type(opts.prompt) == "string" and opts.prompt or ""
+  local system = type(opts.system) == "string" and opts.system or ""
+  local context = type(opts.context) == "string" and opts.context or ""
+  local total_chars = #prompt + #system + #context
+
+  if total_chars > tp.deep_min_chars then
+    return "deep"
+  end
+
+  local op = normalize_operation(opts.operation)
+
+  if tp.micro_operations[op] then
+    if total_chars <= tp.micro_max_chars then
+      return "micro"
+    end
+    return "flash"
+  end
+
+  if tp.explicit_deep_operations[op] or op:match("^coach%s+.*l[45]$") or op:match("^coach%s+l[45]") then
+    return "deep"
+  end
+
+  if tp.reasoning_operations[op] then
+    if total_chars >= tp.reasoning_deep_min_chars then
+      return "deep"
+    end
+    if total_chars >= tp.reasoning_code_min_chars and has_code_and_rewrite(prompt, context, op) then
+      return "deep"
+    end
+    return "flash"
+  end
+
+  if total_chars >= tp.reasoning_deep_min_chars and has_code_and_rewrite(prompt, context, op) then
+    return "deep"
+  end
+
+  return "flash"
+end
+
+--- Resolve an explicit tier or nil/"auto" into a tier key ("micro"|"flash"|"deep"|"local")
+--- or pass through a custom model slug unchanged (loopback always forces "local").
+function M.resolve_tier(model_or_nil, opts)
+  opts = opts or {}
+  if is_loopback_opts(opts) then
+    return "local"
+  end
+  if model_or_nil == nil or model_or_nil == "" or model_or_nil == "auto" then
+    return M.pick_tier({
+      prompt = opts.prompt,
+      system = opts.system,
+      context = opts.context,
+      operation = opts.operation,
+      api_base = opts.api_base,
+      force_local_model = opts.force_local_model,
+    })
+  end
+  return model_or_nil
+end
 
 function M.resolve_model(model, opts)
   if opts and opts.force_local_model then
@@ -218,11 +382,18 @@ function M.resolve_model(model, opts)
   if dest.force_local_model then
     return policy.get_setting("AI_LOCAL_MODEL") or "local"
   end
-  model = model or M.default_model
-  if M.models[model] then
-    return M.models[model]
+  local resolved = model
+  if resolved == nil or resolved == "" or resolved == "auto" then
+    if opts and (opts.prompt ~= nil or opts.system ~= nil or opts.context ~= nil or opts.operation ~= nil) then
+      resolved = M.pick_tier(opts)
+    else
+      resolved = M.default_model
+    end
   end
-  return model
+  if M.models[resolved] then
+    return M.models[resolved]
+  end
+  return resolved
 end
 
 -- ============================================================================
@@ -975,6 +1146,13 @@ function M.call_ai(opts)
   end
 
   local api_base = effective_api_base(opts)
+  local resolved_tier = M.resolve_tier(opts.model, {
+    api_base = api_base,
+    prompt = opts.prompt,
+    system = opts.system,
+    context = opts.context,
+    operation = opts.operation,
+  })
   local auth = policy.authorize_ai_request({
     origin = opts.origin,
     bufnr = opts.bufnr,
@@ -983,12 +1161,12 @@ function M.call_ai(opts)
     mode = opts.mode,
     check_tick = opts.check_tick,
     api_base = api_base,
-    model = opts.model,
+    model = resolved_tier,
     endpoint_path = "/chat/completions",
   })
 
   if not auth.allowed then
-    opts.callback(nil, "AI request blocked by policy: " .. tostring(auth.reason), nil)
+    opts.callback(nil, "AI request blocked by policy: " .. policy.format_denial_reason(auth.reason), nil)
     return nil, auth.reason
   end
 
@@ -998,7 +1176,8 @@ function M.call_ai(opts)
     return nil, bound_err
   end
 
-  local model = auth.force_local_model and auth.effective_model or M.resolve_model(opts.model, { api_base = api_base })
+  local model = auth.force_local_model and auth.effective_model
+    or M.resolve_model(resolved_tier, { api_base = api_base })
 
   local reservation_id = nil
   if auth.bill_paid then

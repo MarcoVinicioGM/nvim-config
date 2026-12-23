@@ -79,7 +79,7 @@ local function authorize_or_block(origin, action_label, opts)
       redirect_study_to_card(origin)
     else
       vim.notify(
-        "AI request blocked by policy: " .. tostring(auth.reason),
+        "AI request blocked by policy: " .. policy.format_denial_reason(auth.reason),
         vim.log.levels.WARN,
         { title = "AI Policy" }
       )
@@ -169,7 +169,7 @@ local function show_result(model_name, title_suffix, text, _usage, req_opts)
   local live = verify_live_display(origin, false)
   if not live.allowed then
     scrub_output(live.reason)
-    vim.notify("AI display blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    vim.notify("AI display blocked by policy: " .. policy.format_denial_reason(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
     return false, live.reason
   end
 
@@ -191,7 +191,7 @@ local function show_result(model_name, title_suffix, text, _usage, req_opts)
           if not pre_live.allowed then
             scrub_output(pre_live.reason)
             vim.notify(
-              "AI follow-up blocked by policy: " .. tostring(pre_live.reason),
+              "AI follow-up blocked by policy: " .. policy.format_denial_reason(pre_live.reason),
               vim.log.levels.WARN,
               { title = "AI Policy" }
             )
@@ -239,7 +239,7 @@ local function show_result(model_name, title_suffix, text, _usage, req_opts)
           if not apply_live.allowed then
             scrub_output(apply_live.reason)
             vim.notify(
-              "AI apply blocked by policy: " .. tostring(apply_live.reason),
+              "AI apply blocked by policy: " .. policy.format_denial_reason(apply_live.reason),
               vim.log.levels.WARN,
               { title = "AI Policy" }
             )
@@ -284,7 +284,12 @@ function M.send_request(req)
     pcall(prev.cancel, "superseded")
   end
 
-  state.last_model = req.model or state.last_model
+  local resolved_tier = ai.resolve_tier(req.model, {
+    prompt = req.prompt,
+    system = req.system,
+    operation = req.title or "AI Call",
+  })
+  state.last_model = resolved_tier or state.last_model
   state.request_id = state.request_id + 1
   local rid = state.request_id
 
@@ -367,10 +372,10 @@ end
 local INTENTS = {
   explain = {
     title = "Explain/Fix",
-    model = "deep", -- reasoning tier: quality matters more than latency here
+    model = nil, -- auto tier via config.ai.pick_tier (explicit "deep" used only by Coach work-escape)
     temperature = 0.1,
     open_buffer = false,
-    -- Reasoning models burn tokens thinking; give them room.
+    -- Give room when auto-escalated to reasoning tier.
     max_tokens = 8192,
     build = function(ctx)
       if ctx.errors ~= "" then
@@ -389,7 +394,7 @@ local INTENTS = {
   },
   test = {
     title = "Unit Test",
-    model = "flash",
+    model = nil, -- auto tier via config.ai.pick_tier
     temperature = 0.2,
     open_buffer = true,
     build = function(ctx)
@@ -401,7 +406,7 @@ local INTENTS = {
   },
   docstring = {
     title = "Docstring",
-    model = "micro",
+    model = nil, -- auto tier via config.ai.pick_tier (Docstring -> micro for modest code)
     temperature = 0.3,
     open_buffer = false,
     build = function(ctx)
@@ -413,7 +418,7 @@ local INTENTS = {
   },
   refactor = {
     title = "Refactor",
-    model = "flash",
+    model = nil, -- auto tier via config.ai.pick_tier
     temperature = 0.4,
     open_buffer = false,
     build = function(ctx)
@@ -458,14 +463,14 @@ function M.ask(intent, opts)
 
   -- General question: still strictly routed through the same study/origin policy.
   if intent == "ask_general" then
-    local auth, deny_reason = authorize_or_block(origin, "Question", { model = opts.model or "flash" })
+    local auth, deny_reason = authorize_or_block(origin, "Question", { model = opts.model })
     if not auth then
       return false, deny_reason
     end
     if opts.user_prompt and opts.user_prompt ~= "" then
       return M.send_request({
         origin = origin,
-        model = opts.model or "flash",
+        model = opts.model,
         prompt = opts.user_prompt,
         title = "Question",
         temperature = 0.7,
@@ -482,7 +487,7 @@ function M.ask(intent, opts)
       end
       M.send_request({
         origin = origin,
-        model = opts.model or "flash",
+        model = opts.model,
         prompt = input,
         title = "Question",
         temperature = 0.7,
@@ -494,7 +499,7 @@ function M.ask(intent, opts)
   if intent == "ask_code" then
     -- Capture context synchronously BEFORE vim.ui.input!
     local pre_ctx = opts.captured_ctx or gather_context(intent)
-    local auth, deny_reason = authorize_or_block(origin, "Code Question", { model = opts.model or "flash" })
+    local auth, deny_reason = authorize_or_block(origin, "Code Question", { model = opts.model })
     if not auth then
       return false, deny_reason
     end
@@ -515,7 +520,7 @@ function M.ask(intent, opts)
       )
       return M.send_request({
         origin = origin,
-        model = opts.model or "flash",
+        model = opts.model,
         prompt = prompt,
         title = "Code Question",
         temperature = 0.7,
@@ -596,7 +601,7 @@ function M.explain_here(opts)
   local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
   local pre_ctx = opts.captured_ctx or gather_context("explain")
 
-  local auth, deny_reason = authorize_or_block(origin, "Here", { model = "flash" })
+  local auth, deny_reason = authorize_or_block(origin, "Here", { model = opts.model })
   if not auth then
     return false, deny_reason
   end
@@ -635,7 +640,7 @@ function M.explain_here(opts)
 
     M.send_request({
       origin = origin,
-      model = "flash",
+      model = opts.model,
       prompt = prompt,
       title = "Here",
       temperature = 0.1,
@@ -672,7 +677,7 @@ function M.ask_smart(opts)
       if intent == "question" then
         M.send_request({
           origin = origin,
-          model = "flash",
+          model = opts.model,
           prompt = input,
           title = "Question",
           temperature = 0.7,
@@ -700,7 +705,7 @@ end
 function M.generate_commit_message(opts)
   opts = opts or {}
   local origin = opts.origin or policy.capture_origin({ bufnr = vim.api.nvim_get_current_buf() })
-  local auth, deny_reason = authorize_or_block(origin, "Commit Message", { model = "micro" })
+  local auth, deny_reason = authorize_or_block(origin, "Commit Message", { model = opts.model })
   if not auth then
     return false, deny_reason
   end
@@ -727,7 +732,7 @@ function M.generate_commit_message(opts)
 
       M.send_request({
         origin = origin,
-        model = "micro",
+        model = opts.model,
         prompt = "Write a conventional commit message for this diff. Return ONLY the message.\n\n" .. diff,
         title = "Commit Message",
         temperature = 0.1,
@@ -754,7 +759,7 @@ function M.toggle_window()
   local live = verify_live_display(state.last_result.origin, false)
   if not live.allowed then
     scrub_output(live.reason)
-    vim.notify("AI reopen blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    vim.notify("AI reopen blocked by policy: " .. policy.format_denial_reason(live.reason), vim.log.levels.WARN, { title = "AI Policy" })
     return false, live.reason
   end
 

@@ -21,6 +21,8 @@ local uv = vim.uv
 -- Fallback pricing (per 1M tokens) for known models.
 local PRICING = {
   ["openai/gpt-oss-20b"] = { input = 0.03, output = 0.13 },
+  ["deepseek/deepseek-v4.1-flash-1214"] = { input = 0.10, output = 0.30 },
+  ["deepseek/deepseek-v4-pro"] = { input = 0.50, output = 1.50 },
   ["qwen/qwen3-coder-30b-a3b-instruct"] = { input = 0.07, output = 0.28 },
   ["z-ai/glm-5.3-flash"] = { input = 0.15, output = 0.50 },
   ["z-ai/glm-5.3"] = { input = 0.70, output = 2.20 },
