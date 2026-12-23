@@ -899,7 +899,7 @@ M.tests = {
         secrets_path,
         table.concat({
           'export OPENROUTER_API_KEY="' .. FILE_OPENROUTER .. '"',
-          'COACH_TUTOR_URL="https://hermes-box.tail5637ac.ts.net:8442"',
+          'COACH_TUTOR_URL="https://studio.example.ts.net:8442"',
           "COACH_TUTOR_TOKEN='" .. FILE_STUDIO_TOK .. "'",
         }, "\n") .. "\n"
       )
@@ -917,7 +917,7 @@ M.tests = {
       local bridge = require("coach.bridge")
       local data_dir = ctx.storage.path("settings-data")
       bridge.set_data_dir(data_dir)
-      A.eq(bridge.get_url(), "https://hermes-box.tail5637ac.ts.net:8442", "bridge must read COACH_TUTOR_URL from secrets.env")
+      A.eq(bridge.get_url(), "https://studio.example.ts.net:8442", "bridge must read COACH_TUTOR_URL from secrets.env")
 
       local origin = policy.capture_origin({ path = vim.fs.joinpath(roots.personal, "Program.cs") })
 

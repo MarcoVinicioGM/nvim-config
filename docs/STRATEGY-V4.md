@@ -23,7 +23,7 @@ Ship the reference-copy exercise end to end first. If it cannot beat opening a b
 
 ## 2. What v3 actually does
 
-I compared the 11 commits in `git log --oneline origin/custom/ai-v2..HEAD` with the checkout, the v3 plan, questions and both implementation reports on hermes-box. The v2 ref exists here only under `origin`. The working tree already had a changed `lazy-lock.json`. Pin findings below use `git show HEAD:lazy-lock.json`, not the installed revisions. Recheck both before changing pins.
+I compared the 11 commits in `git log --oneline origin/custom/ai-v2..HEAD` with the checkout, the v3 plan, questions and both implementation reports on the Study Studio host. The v2 ref exists here only under `origin`. The working tree already had a changed `lazy-lock.json`. Pin findings below use `git show HEAD:lazy-lock.json`, not the installed revisions. Recheck both before changing pins.
 
 | Evidence at this revision | Consequence for v4 |
 |---|---|
@@ -140,7 +140,7 @@ For `md`, keep `git diff --cached --unified=3 -- "*.cs"` as a separate explicit 
 
 ### The existing contract
 
-The current authority is hermes-box's `/root/csharp-tutor/server.py`, especially `build_ide_context`, `build_today_payload`, `extract_guide_checkpoints`, `_passing_attempt`, `submit_prove_evidence` and `handle_ide_*`. The tutor profile's `SOUL.md` sets track scope. Use `COACH_TUTOR_URL=https://hermes-box.tail5637ac.ts.net:8442` on Marco's clients. Loopback `http://127.0.0.1:8850` works only with a local server or deliberate forwarding. Keep TLS verification, Host and Origin protections, and optional `COACH_TUTOR_TOKEN` for IDE POSTs. Load settings before the first bridge action, independent of AI plugin load order. Shell settings win.
+The current authority is the Study Studio server (`server.py`), especially `build_ide_context`, `build_today_payload`, `extract_guide_checkpoints`, `_passing_attempt`, `submit_prove_evidence` and `handle_ide_*`. The tutor profile's `SOUL.md` sets track scope. Use `COACH_TUTOR_URL=https://studio.example.ts.net:8442` on Marco's clients. Loopback `http://127.0.0.1:8850` works only with a local server or deliberate forwarding. Keep TLS verification, Host and Origin protections, and optional `COACH_TUTOR_TOKEN` for IDE POSTs. Load settings before the first bridge action, independent of AI plugin load order. Shell settings win.
 
 | Existing route | Use in v4 |
 |---|---|

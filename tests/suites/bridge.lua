@@ -891,7 +891,7 @@ M.tests = {
       A.falsy(src:find('"%s*%-k%s*"'), "bridge.lua must never pass -k to curl")
       A.falsy(src:find("--insecure", 1, true), "bridge.lua must never pass --insecure to curl")
 
-      local env = setup_install(ctx, "bad-cert", "https://hermes-box.tail5637ac.ts.net:8442")
+      local env = setup_install(ctx, "bad-cert", "https://studio.example.ts.net:8442")
       local studio = make_studio(ctx, {
         context_err = "curl: (60) SSL certificate problem: self signed certificate in certificate chain",
       })
@@ -1121,7 +1121,7 @@ M.tests = {
     fn = function(ctx)
       local A = ctx.assert
       reset_env(ctx)
-      local env = setup_install(ctx, "health-cached", "https://hermes-box.tail5637ac.ts.net:8442")
+      local env = setup_install(ctx, "health-cached", "https://studio.example.ts.net:8442")
 
       -- Static check: health.lua must NOT call proc:wait() or spawn curl.
       local hsrc = read_file(vim.fs.joinpath(ctx.root, "lua", "coach", "health.lua")) or ""
