@@ -1373,7 +1373,11 @@ render_card = function(ep, extra_notice, precomputed)
         })
         if not live.allowed then
           scrub_card(live.reason)
-          vim.notify("Coach apply blocked by policy: " .. tostring(live.reason), vim.log.levels.WARN, { title = "Coach" })
+          vim.notify(
+            "Coach apply blocked by policy: " .. policy.format_denial_reason(live.reason),
+            vim.log.levels.WARN,
+            { title = "Coach" }
+          )
           return
         end
       end

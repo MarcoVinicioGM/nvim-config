@@ -4,7 +4,7 @@
 --   * Consumes immutable committed segments exclusively from coach/spool.lua (no direct offset
 --     tracking of active appender files, no independent queue appenders).
 --   * Loads isolated settings via coach/policy.lua independent of AI plugin load order; shell wins.
---   * Gates EVERY request through coach/policy.lua before HTTP (denies unknown/employer/unresolved
+--   * Gates EVERY request through coach/policy.lua before HTTP (denies unknown/unresolved
 --     origins, plane mode, non-HTTPS remote URLs, and forbidden Prove/formal routes).
 --   * Non-destructively migrates valid legacy rows (preserving original event IDs) and quarantines
 --     legacy/invalid free-text rows locally under quarantine/ before any network operation.

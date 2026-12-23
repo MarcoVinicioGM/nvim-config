@@ -368,7 +368,8 @@ local function verify_apply_policy(target, opts)
     float_buf = opts.float_buf,
   })
   if not auth.allowed then
-    vim.notify("AI apply blocked by policy: " .. tostring(auth.reason), vim.log.levels.WARN, { title = "AI Policy" })
+    local reason_msg = policy.format_denial_reason and policy.format_denial_reason(auth.reason) or tostring(auth.reason)
+    vim.notify("AI apply blocked by policy: " .. reason_msg, vim.log.levels.WARN, { title = "AI Policy" })
     return false, auth.reason
   end
   if

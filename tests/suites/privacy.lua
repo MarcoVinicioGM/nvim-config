@@ -2,7 +2,7 @@
 -- P02 privacy & policy suite:
 --   * Gates config/ai.lua, coach/bridge.lua, coach/capture.lua, plugins/csharp-docs.lua,
 --     and plugins/csharp-docs.lua before any outbound request.
---   * Verifies unknown/employer/unresolved origins are denied everywhere.
+--   * Verifies unknown/unresolved origins are denied everywhere.
 --   * Verifies sibling paths, junctions/symlinks, Windows drive/UNC normalization, and changed roots/drift.
 --   * Plants canaries in visual selection, signature, note, nested field, and old queues;
 --     asserts ZERO canaries on disk in new records, in URLs, argv, or outbound payloads.
@@ -67,11 +67,10 @@ local function make_temp_roots(ctx, tag)
   local personal_study = vim.fs.joinpath(personal, "study-lab")
   local sibling_dash = vim.fs.joinpath(base, "app-work")
   local sibling_num = vim.fs.joinpath(base, "app2")
-  local employer = vim.fs.joinpath(base, "employer")
-  local mixed_employer = vim.fs.joinpath(personal, "vendor-employer")
+  local outside = vim.fs.joinpath(base, "outside")
   local unknown = vim.fs.joinpath(base, "unknown")
 
-  for _, d in ipairs({ personal, personal_study, sibling_dash, sibling_num, employer, mixed_employer, unknown }) do
+  for _, d in ipairs({ personal, personal_study, sibling_dash, sibling_num, outside, unknown }) do
     vim.fn.mkdir(d, "p")
   end
 
@@ -80,8 +79,7 @@ local function make_temp_roots(ctx, tag)
   write_file(vim.fs.joinpath(personal_study, "Lab.cs"), "class Lab { }\n")
   write_file(vim.fs.joinpath(sibling_dash, "Sibling.cs"), "class Sibling { }\n")
   write_file(vim.fs.joinpath(sibling_num, "Sibling2.cs"), "class Sibling2 { }\n")
-  write_file(vim.fs.joinpath(employer, "Secret.cs"), "class Secret { }\n")
-  write_file(vim.fs.joinpath(mixed_employer, "Mixed.cs"), "class Mixed { }\n")
+  write_file(vim.fs.joinpath(outside, "Secret.cs"), "class Secret { }\n")
   write_file(vim.fs.joinpath(unknown, "Unknown.cs"), "class Unknown { }\n")
   write_file(vim.fs.joinpath(unknown, ".coach-study"), "")
 
@@ -91,8 +89,7 @@ local function make_temp_roots(ctx, tag)
     personal_study = personal_study,
     sibling_dash = sibling_dash,
     sibling_num = sibling_num,
-    employer = employer,
-    mixed_employer = mixed_employer,
+    outside = outside,
     unknown = unknown,
   }
 end
@@ -140,7 +137,8 @@ M.tests = {
       local capture = require("coach.capture")
       local ladder = require("coach.ladder")
 
-      -- Even with secrets set and work mode requested, a fresh machine starts CLOSED.
+      -- Explicitly set personal_roots to empty so the test does not depend on host $HOME vs temp dir.
+      policy.set_personal_roots({})
       vim.env.OPENROUTER_API_KEY = "sk-or-test-key"
       vim.env.COACH_TUTOR_TOKEN = "tutor-test-token"
       ladder.set_mode("work")
@@ -224,11 +222,11 @@ M.tests = {
       local roots = make_temp_roots(ctx, "paths")
       local policy = require("coach.policy")
       policy.set_personal_roots({ roots.personal })
-      policy.set_employer_roots({ roots.mixed_employer })
+      A.eq(policy.set_employer_roots, nil, "employer root API must be removed")
 
-      -- Symlink/junction inside personal root pointing out to employer root.
-      local junction = vim.fs.joinpath(roots.personal, "linked_employer")
-      local ok_sym = pcall(vim.uv.fs_symlink, roots.employer, junction)
+      -- Symlink/junction inside personal root pointing out to untrusted outside root.
+      local junction = vim.fs.joinpath(roots.personal, "linked_outside")
+      local ok_sym = pcall(vim.uv.fs_symlink, roots.outside, junction)
       A.truthy(ok_sym, "test fixture symlink should be created")
 
       -- Broken symlink inside personal root.
@@ -253,19 +251,15 @@ M.tests = {
 
       -- Junction/symlink escaping personal root MUST NOT match personal root
       local c_junc = policy.classify_origin({ path = vim.fs.joinpath(junction, "Secret.cs") })
-      A.eq(c_junc.root_class, "unknown", "symlink/junction pointing to employer must NOT match personal root")
+      A.eq(c_junc.root_class, "unknown", "symlink/junction pointing outside must NOT match personal root")
 
       -- Broken symlink -> unresolved (DENY)
       local c_broken = policy.classify_origin({ path = broken })
       A.eq(c_broken.root_class, "unresolved", "broken symlink must classify as unresolved")
 
       -- Dot-dot traversal escaping personal root -> unknown (DENY)
-      local c_trav = policy.classify_origin({ path = roots.personal .. "/../employer/Secret.cs" })
+      local c_trav = policy.classify_origin({ path = roots.personal .. "/../outside/Secret.cs" })
       A.eq(c_trav.root_class, "unknown", ".. traversal out of personal root must be denied")
-
-      -- Nested employer root inside personal root (mixed root) -> employer (DENY)
-      local c_mixed = policy.classify_origin({ path = vim.fs.joinpath(roots.mixed_employer, "Mixed.cs") })
-      A.eq(c_mixed.root_class, "employer", "explicit employer root inside personal root must classify as employer")
 
       -- Study marker inside unknown root NEVER grants personal rights
       local c_unk_study = policy.classify_origin({ path = vim.fs.joinpath(roots.unknown, "Unknown.cs") })
@@ -328,8 +322,8 @@ M.tests = {
       local ok_v = policy.verify_origin(origin)
       A.truthy(ok_v, "unchanged origin verifies cleanly")
 
-      -- Case 1: Buffer changes root to employer/unknown before dispatch.
-      vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(roots.employer, "Secret.cs"))
+      -- Case 1: Buffer changes root to outside/unknown before dispatch.
+      vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(roots.outside, "Secret.cs"))
       local ok_after, reason_after = policy.verify_origin(origin)
       A.falsy(ok_after, "changed buffer root must fail verify_origin")
       A.eq(reason_after, "origin_root_drift", "reason must report origin_root_drift")
@@ -354,10 +348,10 @@ M.tests = {
       local link_origin = policy.capture_origin({ path = vim.fs.joinpath(dyn_link, "Dyn.cs") })
       A.eq(link_origin.root_class, "personal", "symlink targeting inside personal root starts allowed")
 
-      -- Repoint symlink to employer root!
+      -- Repoint symlink to untrusted outside root!
       os.remove(dyn_link)
-      vim.uv.fs_symlink(roots.employer, dyn_link)
-      write_file(vim.fs.joinpath(roots.employer, "Dyn.cs"), "class Dyn {}\n")
+      vim.uv.fs_symlink(roots.outside, dyn_link)
+      write_file(vim.fs.joinpath(roots.outside, "Dyn.cs"), "class Dyn {}\n")
 
       local ok_repoint, repoint_reason = policy.verify_origin(link_origin)
       A.falsy(ok_repoint, "repointed symlink/junction must fail verify_origin")
@@ -1188,8 +1182,8 @@ M.tests = {
             done_b = true
           end,
         })
-        -- Drift buffer root to employer BEFORE LSP replies arrive!
-        vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(roots.employer, "Secret.cs"))
+        -- Drift buffer root to untrusted outside root BEFORE LSP replies arrive!
+        vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(roots.outside, "Secret.cs"))
         for _, req in ipairs(pending_cbs) do
           req.cb({})
         end
@@ -1218,6 +1212,213 @@ M.tests = {
 
       if not ok_test then
         error(err_test, 0)
+      end
+    end,
+  },
+
+  {
+    name = "fresh_default_home_explicit_policy_override_and_legacy_employer_ignored",
+    fn = function(ctx)
+      local A = ctx.assert
+      reset_all_env_and_modules(ctx)
+
+      local policy = require("coach.policy")
+      local saved_home = vim.env.HOME
+      local base = ctx.storage.path("home-default")
+      local fake_home = vim.fs.joinpath(base, "fake-home")
+      local home_proj = vim.fs.joinpath(fake_home, "projects", "demo")
+      local home_study = vim.fs.joinpath(fake_home, "study")
+      local outside_dir = vim.fs.joinpath(base, "outside")
+      local narrow_dir = vim.fs.joinpath(base, "narrow-personal")
+      local legacy_dir = vim.fs.joinpath(fake_home, "legacy-dir")
+
+      for _, d in ipairs({ home_proj, home_study, outside_dir, narrow_dir, legacy_dir }) do
+        vim.fn.mkdir(d, "p")
+      end
+      write_file(vim.fs.joinpath(home_proj, "App.cs"), "class App {}\n")
+      write_file(vim.fs.joinpath(home_study, ".coach-study"), "")
+      write_file(vim.fs.joinpath(home_study, "Lab.cs"), "class Lab {}\n")
+      write_file(vim.fs.joinpath(outside_dir, "Out.cs"), "class Out {}\n")
+      write_file(vim.fs.joinpath(narrow_dir, "Narrow.cs"), "class Narrow {}\n")
+      write_file(vim.fs.joinpath(legacy_dir, "Legacy.cs"), "class Legacy {}\n")
+
+      local ok, err = pcall(function()
+        vim.env.HOME = fake_home
+        vim.env.OPENROUTER_API_KEY = "sk-or-test-home"
+        policy.reset()
+        -- Ensure no policy.json exists at the default path.
+        local missing_policy = vim.fs.joinpath(base, "no-policy.json")
+        policy.set_policy_file(missing_policy)
+
+        -- (a) Fresh default allows files under runtime home and denies files outside home.
+        local c_home = policy.classify_origin({ path = vim.fs.joinpath(home_proj, "App.cs") })
+        A.eq(c_home.root_class, "personal", "fresh default must classify home file as personal")
+        A.eq(c_home.mode, "work", "home project without study marker defaults to work")
+        local auth_home = policy.authorize_ai_request({ path = vim.fs.joinpath(home_proj, "App.cs") })
+        A.eq(auth_home.allowed, true, "fresh default must authorize AI for personal work file under home")
+
+        local c_study = policy.classify_origin({ path = vim.fs.joinpath(home_study, "Lab.cs") })
+        A.eq(c_study.root_class, "personal", "study dir under home remains personal")
+        A.eq(c_study.mode, "study", "study marker under home still tightens to study")
+
+        local c_out = policy.classify_origin({ path = vim.fs.joinpath(outside_dir, "Out.cs") })
+        A.eq(c_out.root_class, "unknown", "path outside home must remain unknown")
+        local auth_out = policy.authorize_ai_request({ path = vim.fs.joinpath(outside_dir, "Out.cs") })
+        A.eq(auth_out.allowed, false, "path outside home must be denied")
+        A.eq(auth_out.reason, "denied_origin:unknown")
+
+        -- (b) Explicit policy.json with personal_roots replaces the default completely (never merges).
+        local explicit_policy = vim.fs.joinpath(base, "explicit-policy.json")
+        write_file(explicit_policy, vim.json.encode({ personal_roots = { narrow_dir } }))
+        policy.reset()
+        policy.set_policy_file(explicit_policy)
+
+        local c_narrow = policy.classify_origin({ path = vim.fs.joinpath(narrow_dir, "Narrow.cs") })
+        A.eq(c_narrow.root_class, "personal", "explicit policy.json root must be personal")
+        local c_home_replaced = policy.classify_origin({ path = vim.fs.joinpath(home_proj, "App.cs") })
+        A.eq(c_home_replaced.root_class, "unknown", "explicit personal_roots must replace home default completely")
+
+        -- (c) Legacy policy.json containing employer_roots is ignored without error (never special class).
+        local legacy_policy_no_pr = vim.fs.joinpath(base, "legacy-policy-1.json")
+        write_file(legacy_policy_no_pr, vim.json.encode({
+          employer_roots = { legacy_dir, outside_dir },
+          trusted_ai_bases = { "https://llm.trusted.example/v1" },
+        }))
+        policy.reset()
+        policy.set_policy_file(legacy_policy_no_pr)
+
+        -- With no personal_roots key, default home applies: legacy_dir (inside home) is personal,
+        -- outside_dir (outside home) is unknown — neither classifies as "employer"!
+        local c_leg_in = policy.classify_origin({ path = vim.fs.joinpath(legacy_dir, "Legacy.cs") })
+        A.eq(c_leg_in.root_class, "personal", "legacy employer_roots key ignored; home path stays personal")
+        local c_leg_out = policy.classify_origin({ path = vim.fs.joinpath(outside_dir, "Out.cs") })
+        A.eq(c_leg_out.root_class, "unknown", "legacy employer_roots key ignored; outside path stays unknown")
+      end)
+
+      vim.env.HOME = saved_home
+      reset_all_env_and_modules(ctx)
+      if not ok then
+        error(err, 0)
+      end
+    end,
+  },
+
+  {
+    name = "coach_root_commands_roundtrip_and_unknown_denial_hint",
+    fn = function(ctx)
+      local A = ctx.assert
+      reset_all_env_and_modules(ctx)
+
+      local policy = require("coach.policy")
+      local ai = require("config.ai")
+      local ai_tools = require("ai-tools")
+      local mentor = require("mentor-rag")
+      local capture = require("coach.capture")
+      local saved_home = vim.env.HOME
+      local orig_notify = vim.notify
+      local notices = {}
+
+      local base = ctx.storage.path("coach-root-cmd")
+      local fake_home = vim.fs.joinpath(base, "home")
+      local extra_a = vim.fs.joinpath(base, "extra-a")
+      local extra_b = vim.fs.joinpath(base, "extra-b")
+      local policy_path = vim.fs.joinpath(base, "nested", "policy.json")
+      for _, d in ipairs({ fake_home, extra_a, extra_b }) do
+        vim.fn.mkdir(d, "p")
+      end
+      write_file(vim.fs.joinpath(extra_a, "A.cs"), "class A {}\n")
+      write_file(vim.fs.joinpath(extra_b, "B.cs"), "class B {}\n")
+
+      local buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(extra_a, "A.cs"))
+      vim.api.nvim_set_current_buf(buf)
+
+      local ok, err = pcall(function()
+        vim.notify = function(msg, level, opts)
+          table.insert(notices, { msg = tostring(msg), level = level, opts = opts })
+        end
+        vim.env.HOME = fake_home
+        vim.env.OPENROUTER_API_KEY = "sk-or-test-cmd"
+        policy.reset()
+        policy.set_policy_file(policy_path)
+        policy.trust_ai_base("https://llm.trusted.example/v1")
+        policy.register_commands()
+
+        -- 1. Unknown-root denial messages across modules include actionable :CoachRoot hint.
+        local ai_err = nil
+        ai.call_ai({
+          bufnr = buf,
+          prompt = "hello",
+          callback = function(_, e) ai_err = e end,
+        })
+        A.match(ai_err, "denied_origin:unknown", "config.ai reports denied_origin:unknown")
+        A.match(ai_err, ":CoachRoot", "config.ai denial includes :CoachRoot hint")
+
+        notices = {}
+        ai_tools.send_request({ prompt = "hello", title = "Question" })
+        A.truthy(#notices >= 1, "ai-tools notified on unknown root")
+        A.match(notices[#notices].msg, ":CoachRoot", "ai-tools denial includes :CoachRoot hint")
+
+        notices = {}
+        mentor.ask_question()
+        A.truthy(#notices >= 1, "mentor-rag notified on unknown root")
+        A.match(notices[#notices].msg, ":CoachRoot", "mentor-rag denial includes :CoachRoot hint")
+
+        notices = {}
+        capture.capture_symbol("IDisposable", { bufnr = buf, silent = false })
+        A.truthy(#notices >= 1, "coach.capture notified on unknown root")
+        A.match(notices[#notices].msg, ":CoachRoot", "coach.capture denial includes :CoachRoot hint")
+
+        local spec = dofile(vim.fs.joinpath(ctx.root, "lua", "plugins", "csharp-docs.lua"))
+        spec[1].config()
+        local csharp_docs = package.loaded["coach.csharp_docs_internal"]
+        notices = {}
+        csharp_docs.fetch_ai_docs("StreamWriter", "System.IO.StreamWriter", nil, nil, policy.capture_origin({ bufnr = buf }))
+        A.truthy(#notices >= 1, "csharp-docs notified on unknown root")
+        A.match(notices[#notices].msg, ":CoachRoot", "csharp-docs denial includes :CoachRoot hint")
+
+        -- 2. :CoachRoot with no args prints status report (roots, policy file, current buffer classification).
+        notices = {}
+        vim.cmd("CoachRoot")
+        A.truthy(#notices >= 1, ":CoachRoot status notifies user")
+        A.match(notices[#notices].msg, "Policy file:", "status includes policy file path")
+        A.match(notices[#notices].msg, "unknown", "status reports current buffer classification")
+
+        -- 3. :CoachRoot <extra_a> trusts extra_a, creates parent dirs, preserves trusted_ai_bases, no employer_roots.
+        vim.cmd("CoachRoot " .. vim.fn.fnameescape(extra_a))
+        A.eq(vim.fn.filereadable(policy_path), 1, "policy.json created atomically with parent dirs")
+        local raw_json = read_file_if_exists(policy_path)
+        local decoded = vim.json.decode(raw_json)
+        A.eq(decoded.employer_roots, nil, "persisted policy.json must not contain employer_roots")
+        A.eq(decoded.trusted_ai_bases, { "https://llm.trusted.example/v1" }, "trusted_ai_bases preserved")
+
+        -- Reload from disk and verify extra_a persists as personal.
+        policy.reset()
+        policy.set_policy_file(policy_path)
+        local c_after_add = policy.classify_origin({ path = vim.fs.joinpath(extra_a, "A.cs") })
+        A.eq(c_after_add.root_class, "personal", "added root persists across reload")
+
+        -- Also add extra_b and remove via :CoachRoot remove <extra_b>.
+        vim.cmd("CoachRoot " .. vim.fn.fnameescape(extra_b))
+        A.eq(policy.classify_origin({ path = vim.fs.joinpath(extra_b, "B.cs") }).root_class, "personal")
+        vim.cmd("CoachRoot remove " .. vim.fn.fnameescape(extra_b))
+        policy.reset()
+        policy.set_policy_file(policy_path)
+        A.eq(policy.classify_origin({ path = vim.fs.joinpath(extra_b, "B.cs") }).root_class, "unknown", ":CoachRoot remove persists removal")
+
+        -- 4. :CoachRootUntrust <extra_a> removes extra_a and persists.
+        vim.cmd("CoachRootUntrust " .. vim.fn.fnameescape(extra_a))
+        policy.reset()
+        policy.set_policy_file(policy_path)
+        A.eq(policy.classify_origin({ path = vim.fs.joinpath(extra_a, "A.cs") }).root_class, "unknown", ":CoachRootUntrust persists removal")
+      end)
+
+      vim.notify = orig_notify
+      vim.env.HOME = saved_home
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      reset_all_env_and_modules(ctx)
+      if not ok then
+        error(err, 0)
       end
     end,
   },

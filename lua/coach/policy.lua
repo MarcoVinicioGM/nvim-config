@@ -1,8 +1,10 @@
 -- coach/policy.lua
 -- Central privacy, root-authority, settings, destination, and metadata validation policy (v4 P02).
 -- Design invariants:
---   * Starts closed on a new machine: unknown, employer, mixed, and unresolved roots are denied
---     for models, telemetry export, remote searches, and background network (even in work mode).
+--   * Fresh-machine default: when no policy.json exists (or has no personal_roots), the user's
+--     runtime home directory is the single default personal root. Anything outside personal roots
+--     (unknown / unresolved) is denied for models, telemetry export, remote searches, and
+--     background network (even in work mode).
 --   * Shell environment variables always win over <stdpath("config")>/secrets.env.
 --   * secrets.env is parsed into an isolated internal table (never dumped into vim.env).
 --   * Only the exact cloud destination (https://openrouter.ai/api/v1/chat/completions) receives
@@ -597,7 +599,9 @@ local state = {
   policy_file_loaded = false,
   policy_file_override = nil,
   personal_roots = {}, -- list of raw configured paths
-  employer_roots = {}, -- list of raw configured blocked paths
+  personal_roots_explicit = false, -- true when policy.json or set_personal_roots explicitly sets personal_roots
+  default_home_resolved = false,
+  default_home_root = nil,
   trusted_ai_bases = {}, -- [normalized_base] = true
   root_mode_overrides = {}, -- [canonical_root] = "study" | "work"
   session_mode_override = nil, -- fallback override only when no root is active; never grants transport/export
@@ -624,6 +628,16 @@ end
 
 local function is_windows_host()
   return vim and vim.fn and vim.fn.has and vim.fn.has("win32") == 1
+end
+
+local function json_encode(tbl)
+  if vim and vim.json and vim.json.encode then
+    return pcall(vim.json.encode, tbl)
+  end
+  if vim and vim.fn and vim.fn.json_encode then
+    return pcall(vim.fn.json_encode, tbl)
+  end
+  return false, "no json encoder"
 end
 
 local function json_decode(str)
@@ -1118,6 +1132,60 @@ local function default_policy_file()
   return join_path(coach_data_dir(), "policy.json")
 end
 
+local function resolve_default_home_root()
+  if state.default_home_resolved then
+    return state.default_home_root
+  end
+  state.default_home_resolved = true
+  local raw = nil
+  if vim and vim.uv and vim.uv.os_homedir then
+    local ok, h = pcall(vim.uv.os_homedir)
+    if ok and type(h) == "string" and h ~= "" then
+      raw = h
+    end
+  end
+  if (not raw or raw == "") and vim and vim.fn and vim.fn.expand then
+    local ok, h = pcall(vim.fn.expand, "~")
+    if ok and type(h) == "string" and h ~= "" and h ~= "~" then
+      raw = h
+    end
+  end
+  if not raw or raw == "" then
+    state.default_home_root = nil
+    return nil
+  end
+  local canon = M.canonicalize_path(raw, { allow_virtual_windows = true })
+  state.default_home_root = canon or M.normalize_path(raw)
+  return state.default_home_root
+end
+
+local function effective_personal_roots()
+  if state.personal_roots_explicit then
+    return state.personal_roots
+  end
+  local home = resolve_default_home_root()
+  if home then
+    return { home }
+  end
+  return {}
+end
+
+local function same_root_path(a, b)
+  local ca = M.canonicalize_path(a, { allow_virtual_windows = true }) or M.normalize_path(a)
+  local cb = M.canonicalize_path(b, { allow_virtual_windows = true }) or M.normalize_path(b)
+  if not ca or not cb then
+    return false
+  end
+  if is_windows_host() or is_windows_style_path(ca) or is_windows_style_path(cb) then
+    return ca:lower() == cb:lower()
+  end
+  return ca == cb
+end
+
+function M.get_policy_file()
+  return default_policy_file()
+end
+
 function M.load_policy_file(opts)
   opts = opts or {}
   if state.policy_file_loaded and not opts.force then
@@ -1136,6 +1204,7 @@ function M.load_policy_file(opts)
     return
   end
   if type(data.personal_roots) == "table" then
+    state.personal_roots_explicit = true
     state.personal_roots = {}
     for _, r in ipairs(data.personal_roots) do
       if type(r) == "string" and r ~= "" then
@@ -1143,14 +1212,7 @@ function M.load_policy_file(opts)
       end
     end
   end
-  if type(data.employer_roots) == "table" then
-    state.employer_roots = {}
-    for _, r in ipairs(data.employer_roots) do
-      if type(r) == "string" and r ~= "" then
-        table.insert(state.employer_roots, r)
-      end
-    end
-  end
+  -- Legacy employer_roots key is intentionally ignored (never read as personal, never errors).
   if type(data.trusted_ai_bases) == "table" then
     state.trusted_ai_bases = {}
     for _, b in ipairs(data.trusted_ai_bases) do
@@ -1164,11 +1226,25 @@ end
 function M.set_policy_file(path)
   state.policy_file_override = path
   state.policy_file_loaded = false
+  state.personal_roots = {}
+  state.personal_roots_explicit = false
+  state.trusted_ai_bases = {}
   bump_version()
+end
+
+function M.get_personal_roots()
+  M.load_policy_file()
+  local src = effective_personal_roots()
+  local out = {}
+  for _, r in ipairs(src) do
+    table.insert(out, r)
+  end
+  return out
 end
 
 function M.set_personal_roots(roots)
   state.policy_file_loaded = true
+  state.personal_roots_explicit = true
   state.personal_roots = {}
   for _, r in ipairs(roots or {}) do
     if type(r) == "string" and r ~= "" then
@@ -1178,23 +1254,288 @@ function M.set_personal_roots(roots)
   bump_version()
 end
 
-function M.add_personal_root(root)
+local function materialize_personal_roots()
   M.load_policy_file()
-  if type(root) == "string" and root ~= "" then
-    table.insert(state.personal_roots, root)
-    bump_version()
+  if not state.personal_roots_explicit then
+    local eff = effective_personal_roots()
+    state.personal_roots = {}
+    for _, r in ipairs(eff) do
+      table.insert(state.personal_roots, r)
+    end
+    state.personal_roots_explicit = true
   end
 end
 
-function M.set_employer_roots(roots)
-  state.policy_file_loaded = true
-  state.employer_roots = {}
-  for _, r in ipairs(roots or {}) do
-    if type(r) == "string" and r ~= "" then
-      table.insert(state.employer_roots, r)
+function M.add_personal_root(root)
+  materialize_personal_roots()
+  if type(root) ~= "string" or root == "" then
+    return false, "invalid_root"
+  end
+  local canon = M.canonicalize_path(root, { allow_virtual_windows = true })
+  local stored = canon or M.normalize_path(root)
+  if not stored then
+    return false, "invalid_root"
+  end
+  for _, existing in ipairs(state.personal_roots) do
+    if same_root_path(existing, stored) then
+      return true, stored
     end
   end
+  table.insert(state.personal_roots, stored)
   bump_version()
+  return true, stored
+end
+
+function M.remove_personal_root(root)
+  materialize_personal_roots()
+  if type(root) ~= "string" or root == "" then
+    return false, "invalid_root"
+  end
+  local removed = false
+  local kept = {}
+  for _, existing in ipairs(state.personal_roots) do
+    if same_root_path(existing, root) then
+      removed = true
+    else
+      table.insert(kept, existing)
+    end
+  end
+  if removed then
+    state.personal_roots = kept
+    bump_version()
+  end
+  return removed, nil
+end
+
+local function encode_json_string_array(arr)
+  if not arr or #arr == 0 then
+    return "[]"
+  end
+  local ok, enc = json_encode(arr)
+  if not ok then
+    return nil
+  end
+  return enc
+end
+
+function M.save_policy_file(opts)
+  opts = opts or {}
+  materialize_personal_roots()
+  local path = opts.path or default_policy_file()
+  local parent = split_parent(M.normalize_path(path) or path)
+  if parent and parent ~= "" and vim and vim.fn and vim.fn.mkdir then
+    pcall(vim.fn.mkdir, parent, "p")
+  end
+
+  local bases = {}
+  for b, ok in pairs(state.trusted_ai_bases) do
+    if ok == true and type(b) == "string" and b ~= "" then
+      table.insert(bases, b)
+    end
+  end
+  table.sort(bases)
+
+  local pr_json = encode_json_string_array(state.personal_roots)
+  local tb_json = encode_json_string_array(bases)
+  if not pr_json or not tb_json then
+    return false, "policy_encode_failed"
+  end
+  local payload = string.format('{\n  "personal_roots": %s,\n  "trusted_ai_bases": %s\n}\n', pr_json, tb_json)
+
+  local pid = (vim and vim.uv and vim.uv.os_getpid and vim.uv.os_getpid()) or 0
+  local tmp = path .. "." .. tostring(pid) .. "." .. random_hex(4) .. ".tmp"
+  local f = io.open(tmp, "w")
+  if not f then
+    return false, "policy_write_failed"
+  end
+  local ok_w = f:write(payload)
+  local ok_fl = f:flush()
+  local ok_cl = f:close()
+  if not ok_w or not ok_fl or not ok_cl then
+    pcall(os.remove, tmp)
+    return false, "policy_write_failed"
+  end
+
+  local ok_ren = os.rename(tmp, path)
+  if not ok_ren then
+    pcall(os.remove, path)
+    ok_ren = os.rename(tmp, path)
+  end
+  if not ok_ren then
+    pcall(os.remove, tmp)
+    return false, "policy_rename_failed"
+  end
+  return true, path
+end
+
+local function expand_user_path(raw_path)
+  if type(raw_path) ~= "string" then
+    return nil
+  end
+  local trimmed = trim(raw_path)
+  if trimmed == "" then
+    return nil
+  end
+  if vim and vim.fn and vim.fn.expand and trimmed:sub(1, 1) == "~" then
+    trimmed = vim.fn.expand(trimmed)
+  end
+  if vim and vim.fn and vim.fn.fnamemodify and not is_windows_style_path(trimmed) and trimmed:sub(1, 1) ~= "/" then
+    trimmed = vim.fn.fnamemodify(trimmed, ":p")
+  end
+  return trimmed
+end
+
+function M.trust_root(raw_path, opts)
+  opts = opts or {}
+  local expanded = expand_user_path(raw_path)
+  if not expanded then
+    return false, "invalid_path", nil
+  end
+  local canon, cerr = M.canonicalize_path(expanded, { allow_virtual_windows = true })
+  if not canon then
+    return false, cerr or "unresolved_path", nil
+  end
+  local ok_add, added_or_err = M.add_personal_root(canon)
+  if not ok_add then
+    return false, added_or_err, nil
+  end
+  local ok_save, path_or_err = M.save_policy_file(opts)
+  if not ok_save then
+    return false, path_or_err, nil
+  end
+  return true, canon, path_or_err
+end
+
+function M.untrust_root(raw_path, opts)
+  opts = opts or {}
+  local target = raw_path
+  if not target or trim(target) == "" then
+    local cur = M.classify_origin({ bufnr = vim and vim.api and vim.api.nvim_get_current_buf() or nil })
+    target = cur.canonical_root or (vim and vim.fn and vim.fn.getcwd and vim.fn.getcwd())
+  end
+  local expanded = expand_user_path(target)
+  if not expanded then
+    return false, "invalid_path", nil
+  end
+  local canon = M.canonicalize_path(expanded, { allow_virtual_windows = true }) or M.normalize_path(expanded)
+  local removed = M.remove_personal_root(canon)
+  if not removed then
+    return false, "root_not_found", M.get_policy_file()
+  end
+  local ok_save, path_or_err = M.save_policy_file(opts)
+  if not ok_save then
+    return false, path_or_err, nil
+  end
+  return true, canon, path_or_err
+end
+
+function M.format_denial_reason(reason)
+  local r = tostring(reason or "denied")
+  if r == "denied_origin:unknown" then
+    return r .. " (path is outside your personal roots; run :CoachRoot <dir> to trust it)"
+  end
+  return r
+end
+
+function M.coach_root_status(opts)
+  opts = opts or {}
+  M.load_policy_file()
+  local bufnr = opts.bufnr or (vim and vim.api and vim.api.nvim_get_current_buf() or nil)
+  local cls = M.classify_origin({ bufnr = bufnr, path = opts.path })
+  local roots = M.get_personal_roots()
+  local pfile = M.get_policy_file()
+  local file_exists = (io.open(pfile, "r") ~= nil)
+  local source_lbl = state.personal_roots_explicit and "explicit" or "default (home directory)"
+  local lines = {
+    "Coach Personal Roots (" .. source_lbl .. ")",
+    "Policy file: " .. tostring(pfile) .. (file_exists and "" or " (not created yet)"),
+    "Trusted roots (" .. tostring(#roots) .. "):",
+  }
+  if #roots == 0 then
+    table.insert(lines, "  (none)")
+  else
+    for _, r in ipairs(roots) do
+      table.insert(lines, "  - " .. tostring(r))
+    end
+  end
+  local buf_lbl = cls.canonical_path or "(unnamed buffer)"
+  table.insert(
+    lines,
+    string.format(
+      "Current buffer: %s -> %s (mode: %s%s)",
+      buf_lbl,
+      tostring(cls.root_class),
+      tostring(cls.mode),
+      cls.reason and (", " .. tostring(cls.reason)) or ""
+    )
+  )
+  return table.concat(lines, "\n"), {
+    policy_file = pfile,
+    explicit = state.personal_roots_explicit,
+    personal_roots = roots,
+    classification = cls,
+  }
+end
+
+function M.register_commands()
+  if not (vim and vim.api and vim.api.nvim_create_user_command) then
+    return
+  end
+
+  vim.api.nvim_create_user_command("CoachRoot", function(cmd)
+    local arg = trim(cmd.args or "")
+    if arg == "" then
+      local report = M.coach_root_status()
+      vim.notify(report, vim.log.levels.INFO, { title = "Coach Policy" })
+      return
+    end
+    local remove_arg = arg:match("^remove%s+(.+)$")
+    if remove_arg then
+      local ok, res, pfile = M.untrust_root(remove_arg)
+      if not ok then
+        vim.notify("CoachRoot remove: " .. tostring(res), vim.log.levels.WARN, { title = "Coach Policy" })
+      else
+        vim.notify(
+          "CoachRoot: removed " .. tostring(res) .. " (saved to " .. tostring(pfile) .. ")",
+          vim.log.levels.INFO,
+          { title = "Coach Policy" }
+        )
+      end
+      return
+    end
+    local ok, res, pfile = M.trust_root(arg)
+    if not ok then
+      vim.notify("CoachRoot: failed to trust path (" .. tostring(res) .. ")", vim.log.levels.ERROR, { title = "Coach Policy" })
+    else
+      vim.notify(
+        "CoachRoot: trusted " .. tostring(res) .. " (saved to " .. tostring(pfile) .. ")",
+        vim.log.levels.INFO,
+        { title = "Coach Policy" }
+      )
+    end
+  end, {
+    nargs = "?",
+    complete = "dir",
+    desc = "Show personal roots or trust a directory (or :CoachRoot remove <dir>)",
+  })
+
+  vim.api.nvim_create_user_command("CoachRootUntrust", function(cmd)
+    local arg = trim(cmd.args or "")
+    local ok, res, pfile = M.untrust_root(arg ~= "" and arg or nil)
+    if not ok then
+      vim.notify("CoachRootUntrust: " .. tostring(res), vim.log.levels.WARN, { title = "Coach Policy" })
+    else
+      vim.notify(
+        "CoachRootUntrust: removed " .. tostring(res) .. " (saved to " .. tostring(pfile) .. ")",
+        vim.log.levels.INFO,
+        { title = "Coach Policy" }
+      )
+    end
+  end, {
+    nargs = "?",
+    complete = "dir",
+    desc = "Remove a personal root and persist policy.json",
+  })
 end
 
 function M.trust_ai_base(base)
@@ -1234,7 +1575,9 @@ function M.reset()
   state.policy_file_loaded = false
   state.policy_file_override = nil
   state.personal_roots = {}
-  state.employer_roots = {}
+  state.personal_roots_explicit = false
+  state.default_home_resolved = false
+  state.default_home_root = nil
   state.trusted_ai_bases = {}
   state.root_mode_overrides = {}
   state.session_mode_override = nil
@@ -1346,7 +1689,7 @@ local function match_configured_roots(canonical_target, root_list)
 end
 
 --- Classify a path/buffer/project_root into root_class and effective mode.
---- root_class: "personal" | "employer" | "unknown" | "unresolved"
+--- root_class: "personal" | "unknown" | "unresolved"
 function M.classify_origin(opts)
   M.load_policy_file()
   opts = opts or {}
@@ -1399,19 +1742,7 @@ function M.classify_origin(opts)
     }
   end
 
-  -- Explicit employer/blocked root always wins (including nested/mixed roots).
-  local employer_match = match_configured_roots(canon_path, state.employer_roots)
-  if employer_match then
-    return {
-      root_class = "employer",
-      mode = "study",
-      canonical_path = canon_path,
-      canonical_root = employer_match,
-      reason = "employer_root",
-    }
-  end
-
-  local personal_match = match_configured_roots(canon_path, state.personal_roots)
+  local personal_match = match_configured_roots(canon_path, effective_personal_roots())
   if not personal_match then
     return {
       root_class = "unknown",
@@ -1435,7 +1766,7 @@ function M.classify_origin(opts)
     -- Explicit per-root session override on an already-authorized personal root.
     effective_mode = "work"
   elseif state.session_mode_override == "study" then
-    -- Session-wide study override tightens policy (never expands unknown/employer/study-marked roots).
+    -- Session-wide study override tightens policy (never expands unknown/study-marked roots).
     effective_mode = "study"
   end
 
@@ -1477,10 +1808,6 @@ function M.resolve_mode_from_origin(cls, opts)
     return cls.mode
   end
 
-  if cls.root_class == "employer" then
-    return "study"
-  end
-
   if cls.canonical_path and has_study_marker(cls.canonical_path, nil, opts.study_markers) then
     return "study"
   end
@@ -1506,7 +1833,7 @@ end
 --- Resolve effective coach mode ("study" | "work") for a buffer/path/root without
 --- relying on any sticky global detected_mode.
 --- NOTE: A session/local mode override NEVER grants AI/network/export permission on
---- unknown/employer roots (those gates check classify_origin().root_class == "personal").
+--- unknown/unresolved roots (those gates check classify_origin().root_class == "personal").
 function M.resolve_mode(opts)
   opts = opts or {}
   if type(opts) == "number" then
@@ -2300,7 +2627,7 @@ local function resolve_active_editor_bufnr(float_buf)
 end
 
 --- Unified entrypoint gate for AI tools, mentor actions, docs expansion, follow-ups, and direct L5 escape.
---- Binds/verifies origin, denies unknown/employer/unresolved roots, and blocks study mode (even without findings).
+--- Binds/verifies origin, denies unknown/unresolved roots, and blocks study mode (even without findings).
 function M.authorize_entrypoint(opts)
   M.load_settings()
   M.load_policy_file()
@@ -2321,7 +2648,7 @@ function M.authorize_entrypoint(opts)
     return {
       allowed = false,
       reason = reason,
-      message = "Action blocked by policy (" .. reason .. ").",
+      message = "Action blocked by policy (" .. M.format_denial_reason(reason) .. ").",
       origin = origin,
     }
   end
@@ -3311,5 +3638,7 @@ end
 -- Expose static maps for callers (e.g. coach/capture.lua) without duplication.
 M.CATALOG_CONCEPTS = CATALOG_CONCEPTS
 M.CATALOG_DOC_URLS = CATALOG_DOC_URLS
+
+pcall(M.register_commands)
 
 return M

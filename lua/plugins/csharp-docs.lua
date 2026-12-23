@@ -21,7 +21,7 @@ return {
 
       local config = {
         legacy_cache_dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "csharp-docs-cache"),
-        ai_model = "flash", -- explicit opt-in expansion only (personal work root only)
+        ai_model = nil, -- auto tier via config.ai.pick_tier (personal work root only)
         max_session_cache = 32,
       }
 
@@ -423,7 +423,7 @@ return {
         if not live.allowed then
           scrub_output(live.reason)
           vim.notify(
-            "C# Docs AI display blocked by policy (" .. tostring(live.reason) .. ")",
+            "C# Docs AI display blocked by policy (" .. policy.format_denial_reason(live.reason) .. ")",
             vim.log.levels.WARN,
             { title = "C# Docs" }
           )
@@ -478,7 +478,7 @@ return {
         })
         if not auth.allowed then
           vim.notify(
-            "C# Docs AI expansion blocked by policy (" .. tostring(auth.reason) .. ")",
+            "C# Docs AI expansion blocked by policy (" .. policy.format_denial_reason(auth.reason) .. ")",
             vim.log.levels.WARN,
             { title = "C# Docs" }
           )

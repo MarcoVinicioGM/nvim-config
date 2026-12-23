@@ -540,7 +540,7 @@ function M.escape_hatch_explain(_opts)
       end
     else
       vim.notify(
-        "Direct work escape blocked by policy: " .. tostring(auth.reason),
+        "Direct work escape blocked by policy: " .. policy.format_denial_reason(auth.reason),
         vim.log.levels.WARN,
         { title = "Coach" }
       )
@@ -625,6 +625,7 @@ function M.escape_hatch_explain(_opts)
         origin = origin,
         captured_ctx = pre_ctx,
         episode = ep,
+        model = "deep",
       })
     end
   )
@@ -745,6 +746,8 @@ local function register_commands()
   vim.api.nvim_create_user_command("CoachSync", function()
     M.sync_tutor()
   end, { desc = "Sync Coach telemetry & context with C# Study Studio" })
+
+  policy.register_commands()
 end
 
 function M.setup(opts)

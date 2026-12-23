@@ -473,7 +473,7 @@ local function finalize_capture(symbol, signature, def_info, opts)
   if not auth.allowed then
     if opts.silent ~= true then
       vim.notify(
-        "Coach Capture: blocked by policy (" .. tostring(auth.reason) .. ")",
+        "Coach Capture: blocked by policy (" .. policy.format_denial_reason(auth.reason) .. ")",
         vim.log.levels.INFO,
         { title = "Coach Capture" }
       )
@@ -675,7 +675,7 @@ function M.capture_at_cursor(opts)
   if not pre_auth.allowed then
     if opts.silent ~= true then
       vim.notify(
-        "Coach Capture: blocked by policy (" .. tostring(pre_auth.reason) .. ")",
+        "Coach Capture: blocked by policy (" .. policy.format_denial_reason(pre_auth.reason) .. ")",
         vim.log.levels.INFO,
         { title = "Coach Capture" }
       )
